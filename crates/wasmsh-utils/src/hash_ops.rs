@@ -34,13 +34,13 @@ pub(crate) fn util_sha512sum(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run_hash(
         name: &str,
         func: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
         stdin: Option<&[u8]>,
     ) -> (i32, String) {
         let mut output = VecOutput::default();
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn sha1_empty() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_hash("sha1sum", util_sha1sum, &["sha1sum"], &mut fs, Some(b""));
         assert_eq!(status, 0);
         // SHA-1 of empty input = da39a3ee5e6b4b0d3255bfef95601890afd80709
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn sha1_abc() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_hash("sha1sum", util_sha1sum, &["sha1sum"], &mut fs, Some(b"abc"));
         assert_eq!(status, 0);
         // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn sha1_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello").unwrap();
         fs.close(h);
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn sha512_empty() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_hash(
             "sha512sum",
             util_sha512sum,
@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn sha512_abc() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_hash(
             "sha512sum",
             util_sha512sum,
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn sha1_missing_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_hash(
             "sha1sum",
             util_sha1sum,
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn sha512_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"test data").unwrap();
         fs.close(h);

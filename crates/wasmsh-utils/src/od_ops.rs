@@ -517,10 +517,10 @@ fn render_line(
 mod tests {
     use super::*;
     use crate::VecOutput;
-    use wasmsh_fs::MemoryFs;
+    use wasmsh_fs::BackendFs;
 
     fn od(argv: &[&str], stdin: Option<&[u8]>) -> (i32, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {

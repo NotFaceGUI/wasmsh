@@ -1666,9 +1666,9 @@ pub(crate) fn util_mktemp(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
 mod tests {
     use super::*;
     use crate::{UtilContext, UtilStdin, VecOutput};
-    use wasmsh_fs::MemoryFs;
+    use wasmsh_fs::BackendFs;
 
-    fn run_cat(argv: &[&str], stdin: Option<&[u8]>, fs: &mut MemoryFs) -> (i32, String, String) {
+    fn run_cat(argv: &[&str], stdin: Option<&[u8]>, fs: &mut BackendFs) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1691,7 +1691,7 @@ mod tests {
 
     #[test]
     fn cat_number_nonblank_streams_stdin() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, stdout, stderr) = run_cat(&["cat", "-b"], Some(b"a\n\nb\n"), &mut fs);
         assert_eq!(status, 0);
         assert!(stderr.is_empty());
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[test]
     fn cat_show_tabs_and_ends_streams_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/tabbed.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"a\tb\n").unwrap();
         fs.close(h);
@@ -1713,7 +1713,7 @@ mod tests {
 
     #[test]
     fn cat_plain_file_streams_without_flags() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/plain.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello\nworld\n").unwrap();
         fs.close(h);
@@ -1725,7 +1725,7 @@ mod tests {
     }
 
     /// Run `cat` and return raw stdout bytes so binary inputs survive.
-    fn run_cat_bytes(argv: &[&str], fs: &mut MemoryFs) -> (i32, Vec<u8>) {
+    fn run_cat_bytes(argv: &[&str], fs: &mut BackendFs) -> (i32, Vec<u8>) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1744,7 +1744,7 @@ mod tests {
 
     #[test]
     fn cat_passes_through_a_nul_byte() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/nul.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"a\0b").unwrap();
         fs.close(h);
@@ -1755,7 +1755,7 @@ mod tests {
 
     #[test]
     fn cat_preserves_a_leading_bom() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/bom.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"\xEF\xBB\xBFhi\n").unwrap();
         fs.close(h);

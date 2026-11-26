@@ -928,10 +928,10 @@ fn fd_walk(
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn make_search_fs() -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_search_fs() -> BackendFs {
+        let mut fs = BackendFs::new();
         fs.create_dir("/project").unwrap();
         fs.create_dir("/project/src").unwrap();
 
@@ -970,7 +970,7 @@ mod tests {
         fs
     }
 
-    fn run_rg(argv: &[&str], fs: &mut MemoryFs, cwd: &str) -> (i32, String, String) {
+    fn run_rg(argv: &[&str], fs: &mut BackendFs, cwd: &str) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn rg_invert_match() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"alpha\nbeta\ngamma\n").unwrap();
         fs.close(h);
@@ -1072,7 +1072,7 @@ mod tests {
 
     #[test]
     fn rg_word_regexp() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello\nhelloworld\nworld hello world\n")
             .unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
 
     #[test]
     fn rg_fixed_strings() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello.world\nhello world\nhelloxworld\n")
             .unwrap();
@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn rg_line_numbers() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"aaa\nbbb\nccc\nbbb\n").unwrap();
         fs.close(h);
@@ -1115,7 +1115,7 @@ mod tests {
 
     #[test]
     fn rg_context_lines() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"line1\nline2\nMATCH\nline4\nline5\n")
             .unwrap();
@@ -1130,7 +1130,7 @@ mod tests {
 
     #[test]
     fn rg_hidden_files() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/dir").unwrap();
         let h = fs.open("/dir/.hidden", OpenOptions::write()).unwrap();
         fs.write_file(h, b"secret data\n").unwrap();
@@ -1153,7 +1153,7 @@ mod tests {
 
     #[test]
     fn rg_max_count() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"match1\nmatch2\nmatch3\nmatch4\n")
             .unwrap();
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn rg_no_heading() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello there\n").unwrap();
         fs.close(h);
@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn rg_regex_dot() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"cat\ncar\ncap\ndog\n").unwrap();
         fs.close(h);
@@ -1197,7 +1197,7 @@ mod tests {
 
     #[test]
     fn rg_regex_anchors() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello world\nworld hello\n").unwrap();
         fs.close(h);
@@ -1212,7 +1212,7 @@ mod tests {
 
     #[test]
     fn rg_regex_char_class() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"bat\nbet\nbit\nbut\nbot\n").unwrap();
         fs.close(h);
@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn rg_missing_pattern() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _, err) = run_rg(&["rg"], &mut fs, "/");
         assert_eq!(status, 2);
         assert!(err.contains("missing pattern"));
@@ -1236,7 +1236,7 @@ mod tests {
 
     #[test]
     fn rg_regex_digit() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"abc\n123\na1b\n").unwrap();
         fs.close(h);
@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn rg_uses_cwd_when_no_path() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/mydir").unwrap();
         let h = fs.open("/mydir/file.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"findme\n").unwrap();
@@ -1265,7 +1265,7 @@ mod tests {
     // fd tests
     // -----------------------------------------------------------------------
 
-    fn run_fd(argv: &[&str], fs: &mut MemoryFs, cwd: &str) -> (i32, String, String) {
+    fn run_fd(argv: &[&str], fs: &mut BackendFs, cwd: &str) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1286,8 +1286,8 @@ mod tests {
         )
     }
 
-    fn make_fd_fs() -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_fd_fs() -> BackendFs {
+        let mut fs = BackendFs::new();
         fs.create_dir("/root").unwrap();
         fs.create_dir("/root/sub").unwrap();
         fs.create_dir("/root/sub/deep").unwrap();
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn rg_after_and_before_context() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/ctx.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"line1\nline2\nTARGET\nline4\nline5\nline6\n")
             .unwrap();
@@ -1490,7 +1490,7 @@ mod tests {
 
     #[test]
     fn rg_combined_context() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/cc.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"a\nb\nc\nMATCH\ne\nf\ng\n").unwrap();
         fs.close(h);
@@ -1510,7 +1510,7 @@ mod tests {
 
     #[test]
     fn rg_no_heading_flat() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/flat").unwrap();
         let h = fs.open("/flat/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello\n").unwrap();
@@ -1533,7 +1533,7 @@ mod tests {
 
     #[test]
     fn rg_max_count_1() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/mc.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hit1\nhit2\nhit3\n").unwrap();
         fs.close(h);
@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn rg_word_regexp_no_partial() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/wr.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"cat\ncatch\nthe cat sat\ncatalog\n")
             .unwrap();
@@ -1574,7 +1574,7 @@ mod tests {
 
     #[test]
     fn rg_regex_digit_plus() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/nums.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"abc\n42\nno digits\n100x\n").unwrap();
         fs.close(h);
@@ -1589,7 +1589,7 @@ mod tests {
 
     #[test]
     fn rg_regex_uppercase_class() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/upper.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello\nWorld\nGOOD\nlower\n").unwrap();
         fs.close(h);
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[test]
     fn rg_regex_foo_dot_star_bar() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/rx.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"foobar\nfoo__bar\nfoo 123 bar\nbaz\n")
             .unwrap();

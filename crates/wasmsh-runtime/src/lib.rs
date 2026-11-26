@@ -4214,6 +4214,18 @@ impl WorkerRuntime {
         }
     }
 
+    /// Install a direct host filesystem bridge on standalone and native targets.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn set_host_fs_bridge(&mut self, bridge: std::sync::Arc<dyn wasmsh_fs::HostFsBridge>) {
+        self.fs.set_host_bridge(bridge);
+    }
+
+    /// Return standalone filesystem operations to memory.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn clear_host_fs_bridge(&mut self) {
+        self.fs.clear_host_bridge();
+    }
+
     /// Register a handler for external commands (e.g. `python3` in Pyodide).
     pub fn set_external_handler(&mut self, handler: ExternalCommandHandler) {
         self.external_handler = Some(handler);

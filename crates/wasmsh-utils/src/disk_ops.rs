@@ -332,12 +332,12 @@ fn vfs_total_size(fs: &BackendFs, path: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run_util(
         func: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
         cwd: &str,
     ) -> (i32, VecOutput) {
         let mut output = VecOutput::default();
@@ -356,8 +356,8 @@ mod tests {
         (status, output)
     }
 
-    fn make_fs() -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_fs() -> BackendFs {
+        let mut fs = BackendFs::new();
         fs.create_dir("/dir").unwrap();
         let h = fs.open("/dir/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello").unwrap(); // 5 bytes

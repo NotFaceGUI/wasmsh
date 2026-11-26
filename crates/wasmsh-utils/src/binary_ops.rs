@@ -1093,12 +1093,12 @@ fn is_valid_utf8_text(data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run_util(
         func: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
         stdin: Option<&[u8]>,
     ) -> (i32, VecOutput) {
         let mut output = VecOutput::default();
@@ -1119,7 +1119,7 @@ mod tests {
 
     #[test]
     fn xxd_basic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_xxd, &["xxd"], &mut fs, Some(b"Hello World\n"));
         assert_eq!(status, 0);
         let s = out.stdout_str();
@@ -1129,7 +1129,7 @@ mod tests {
 
     #[test]
     fn xxd_plain_mode() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_xxd, &["xxd", "-p"], &mut fs, Some(b"AB"));
         assert_eq!(status, 0);
         assert_eq!(out.stdout_str().trim(), "4142");
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[test]
     fn xxd_reverse() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let hex = b"00000000: 4142 4344\n";
         let (status, out) = run_util(util_xxd, &["xxd", "-r"], &mut fs, Some(hex));
         assert_eq!(status, 0);
@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn xxd_c_include() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_xxd, &["xxd", "-i"], &mut fs, Some(b"AB"));
         assert_eq!(status, 0);
         let s = out.stdout_str();
@@ -1157,7 +1157,7 @@ mod tests {
 
     #[test]
     fn xxd_limit() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(
             util_xxd,
             &["xxd", "-l", "2", "-p"],
@@ -1170,7 +1170,7 @@ mod tests {
 
     #[test]
     fn dd_basic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/input.dat", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hello world").unwrap();
         fs.close(h);
@@ -1193,7 +1193,7 @@ mod tests {
 
     #[test]
     fn dd_ucase() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_dd, &["dd", "conv=ucase"], &mut fs, Some(b"hello"));
         assert_eq!(status, 0);
         assert_eq!(&out.stdout, b"HELLO");
@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn dd_count() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_dd, &["dd", "bs=1", "count=3"], &mut fs, Some(b"hello"));
         assert_eq!(status, 0);
         assert_eq!(&out.stdout, b"hel");
@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn strings_basic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut data = Vec::new();
         data.extend_from_slice(b"\x00\x01hello world\x00\x02ab\x00longer string here\x00");
         let (status, out) = run_util(util_strings, &["strings"], &mut fs, Some(&data));
@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn strings_min_len() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let data = b"\x00ab\x00abcde\x00";
         let (status, out) = run_util(util_strings, &["strings", "-n", "2"], &mut fs, Some(data));
         assert_eq!(status, 0);
@@ -1233,7 +1233,7 @@ mod tests {
 
     #[test]
     fn split_by_lines() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/input.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"a\nb\nc\nd\ne\n").unwrap();
         fs.close(h);
@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn split_numeric_suffix() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/input.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"a\nb\nc\nd\n").unwrap();
         fs.close(h);
@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn split_by_bytes() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"0123456789").unwrap();
         fs.close(h);
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn file_png_magic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.extend_from_slice(&[0; 32]); // some extra data
         let h = fs.open("/image.png", OpenOptions::write()).unwrap();
@@ -1318,7 +1318,7 @@ mod tests {
 
     #[test]
     fn file_json_content() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.json", OpenOptions::write()).unwrap();
         fs.write_file(h, b"{\"key\":\"val\"}").unwrap();
         fs.close(h);
@@ -1331,7 +1331,7 @@ mod tests {
 
     #[test]
     fn file_plain_text() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/readme.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"Hello world, this is ASCII text.")
             .unwrap();
@@ -1345,7 +1345,7 @@ mod tests {
 
     #[test]
     fn file_extension_fallback() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Plain text content but .py extension — should detect via extension
         let h = fs.open("/script.py", OpenOptions::write()).unwrap();
         fs.write_file(h, b"print('hello')").unwrap();
@@ -1359,7 +1359,7 @@ mod tests {
 
     #[test]
     fn file_binary_data() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let data: Vec<u8> = (0u8..=255).collect();
         let h = fs.open("/binary.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, &data).unwrap();
@@ -1373,7 +1373,7 @@ mod tests {
 
     #[test]
     fn file_brief_mode() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"just text").unwrap();
         fs.close(h);
@@ -1388,7 +1388,7 @@ mod tests {
 
     #[test]
     fn file_mime_type() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/doc.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"plain text content").unwrap();
         fs.close(h);
@@ -1401,7 +1401,7 @@ mod tests {
 
     #[test]
     fn file_gzip_magic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut gz = vec![0x1Fu8, 0x8B, 0x08, 0x00];
         gz.extend_from_slice(&[0; 20]); // filler
         let h = fs.open("/archive.gz", OpenOptions::write()).unwrap();
@@ -1416,7 +1416,7 @@ mod tests {
 
     #[test]
     fn file_shebang() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/run.sh", OpenOptions::write()).unwrap();
         fs.write_file(h, b"#!/bin/bash\necho hi\n").unwrap();
         fs.close(h);
@@ -1429,7 +1429,7 @@ mod tests {
 
     #[test]
     fn file_missing() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _out) = run_util(util_file, &["file", "/nonexistent"], &mut fs, None);
         assert_eq!(status, 1);
     }
@@ -1449,7 +1449,7 @@ mod tests {
 
     #[test]
     fn xxd_c_include_from_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"\x01\x02\x03").unwrap();
         fs.close(h);
@@ -1472,7 +1472,7 @@ mod tests {
 
     #[test]
     fn xxd_reverse_plain_hex() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Feed plain hex (no offsets) through -r
         let hex_input = b"48656c6c6f";
         let (status, out) = run_util(util_xxd, &["xxd", "-r"], &mut fs, Some(hex_input));
@@ -1486,7 +1486,7 @@ mod tests {
 
     #[test]
     fn xxd_limit_5_bytes() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(
             util_xxd,
             &["xxd", "-l", "5"],
@@ -1506,7 +1506,7 @@ mod tests {
 
     #[test]
     fn xxd_skip_3_bytes() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(
             util_xxd,
             &["xxd", "-s", "3", "-p"],
@@ -1525,7 +1525,7 @@ mod tests {
 
     #[test]
     fn dd_conv_lcase() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(
             util_dd,
             &["dd", "conv=lcase"],
@@ -1542,7 +1542,7 @@ mod tests {
 
     #[test]
     fn dd_conv_ucase_from_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/input.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"lower case text").unwrap();
         fs.close(h);
@@ -1562,7 +1562,7 @@ mod tests {
 
     #[test]
     fn dd_count_with_bs() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // 20 bytes input, bs=5, count=2 => read 10 bytes
         let (status, out) = run_util(
             util_dd,
@@ -1580,7 +1580,7 @@ mod tests {
 
     #[test]
     fn dd_stderr_stats() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_util(util_dd, &["dd", "bs=1", "count=3"], &mut fs, Some(b"abcde"));
         assert_eq!(status, 0);
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[test]
     fn strings_min_len_8() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut data = Vec::new();
         data.extend_from_slice(b"\x00short\x00");
         data.extend_from_slice(b"\x00longstring\x00");
@@ -1617,7 +1617,7 @@ mod tests {
 
     #[test]
     fn split_by_10_bytes() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"0123456789abcdefghij12345").unwrap();
         fs.close(h);
@@ -1650,7 +1650,7 @@ mod tests {
 
     #[test]
     fn split_into_3_chunks() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.bin", OpenOptions::write()).unwrap();
         fs.write_file(h, b"123456789").unwrap(); // 9 bytes / 3 = 3 each
         fs.close(h);
@@ -1683,7 +1683,7 @@ mod tests {
 
     #[test]
     fn split_numeric_suffixes() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/input.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"line1\nline2\nline3\n").unwrap();
         fs.close(h);
@@ -1705,7 +1705,7 @@ mod tests {
 
     #[test]
     fn file_mime_png() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.extend_from_slice(&[0; 20]);
         let h = fs.open("/img.png", OpenOptions::write()).unwrap();
@@ -1718,7 +1718,7 @@ mod tests {
 
     #[test]
     fn file_mime_gzip() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut gz = vec![0x1Fu8, 0x8B, 0x08, 0x00];
         gz.extend_from_slice(&[0; 20]);
         let h = fs.open("/arc.gz", OpenOptions::write()).unwrap();
@@ -1731,7 +1731,7 @@ mod tests {
 
     #[test]
     fn file_mime_json() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/data.json", OpenOptions::write()).unwrap();
         fs.write_file(h, b"{\"a\":1}").unwrap();
         fs.close(h);
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn file_wasm_magic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut wasm = vec![0x00u8, b'a', b's', b'm'];
         wasm.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // version
         let h = fs.open("/module.wasm", OpenOptions::write()).unwrap();
@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     fn file_elf_magic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut elf = vec![0x7Fu8, b'E', b'L', b'F'];
         elf.extend_from_slice(&[0; 20]);
         let h = fs.open("/binary.elf", OpenOptions::write()).unwrap();
@@ -1785,7 +1785,7 @@ mod tests {
 
     #[test]
     fn file_pdf_magic() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut pdf = b"%PDF-1.4 ".to_vec();
         pdf.extend_from_slice(&[0; 20]);
         let h = fs.open("/doc.pdf", OpenOptions::write()).unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
 
     #[test]
     fn file_mime_wasm() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut wasm = vec![0x00u8, b'a', b's', b'm'];
         wasm.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
         let h = fs.open("/mod.wasm", OpenOptions::write()).unwrap();
@@ -1816,7 +1816,7 @@ mod tests {
 
     #[test]
     fn file_mime_elf() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut elf = vec![0x7Fu8, b'E', b'L', b'F'];
         elf.extend_from_slice(&[0; 20]);
         let h = fs.open("/bin.elf", OpenOptions::write()).unwrap();
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn file_mime_pdf() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut pdf = b"%PDF-1.7 ".to_vec();
         pdf.extend_from_slice(&[0; 20]);
         let h = fs.open("/doc.pdf", OpenOptions::write()).unwrap();

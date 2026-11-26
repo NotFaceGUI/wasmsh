@@ -3,6 +3,9 @@
 //! Thin adapter around [`wasmsh_runtime::WorkerRuntime`] that adds
 //! `wasm-bindgen` entry points for the browser worker.
 
+#[cfg(target_arch = "wasm32")]
+mod host_fs;
+
 // Re-export the runtime so downstream consumers (testkit, benches) work unchanged.
 pub use wasmsh_runtime::{extglob_match, BrowserConfig, WorkerRuntime};
 
@@ -3584,6 +3587,22 @@ mod wasm_bindings {
                 FixedClock::new(unix_ms).map_err(|error| JsValue::from_str(&error.to_string()))?;
             self.runtime.set_clock_provider(Box::new(clock));
             Ok(())
+        }
+
+        /// Route filesystem operations directly to a synchronous host callback.
+        /// Install after init; temporary paths stay private in memory.
+        /// The callback receives (op, path, arg, Uint8Array) and returns an object.
+        pub fn set_fs_callback(&mut self, callback: js_sys::Function) -> bool {
+            self.runtime.set_host_fs_bridge(std::sync::Arc::new(
+                crate::host_fs::JsHostFsBridge::new(callback),
+            ));
+            true
+        }
+
+        /// Remove the host filesystem callback and return to memory-only paths.
+        pub fn clear_fs_callback(&mut self) -> bool {
+            self.runtime.clear_host_fs_bridge();
+            true
         }
 
         /// Install a synchronous external executor. The callback receives

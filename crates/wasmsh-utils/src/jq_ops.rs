@@ -387,10 +387,10 @@ fn finalize_jq_status(
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run(argv: &[&str], stdin: Option<&[u8]>) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -412,7 +412,7 @@ mod tests {
     }
 
     fn run_with_file(argv: &[&str], path: &str, content: &[u8]) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, content).unwrap();
         fs.close(h);
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn missing_file_errors() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {

@@ -1206,12 +1206,12 @@ fn tar_list(ctx: &mut UtilContext<'_>, archive_path: &str, gzipped: bool) -> i32
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run_util(
         func: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
         cwd: &str,
     ) -> (i32, VecOutput) {
         let mut output = VecOutput::default();
@@ -1232,7 +1232,7 @@ mod tests {
 
     #[test]
     fn gzip_roundtrip() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/test.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"Hello, World!").unwrap();
         fs.close(h);
@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn gzip_keep() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/keep.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"data").unwrap();
         fs.close(h);
@@ -1271,7 +1271,7 @@ mod tests {
 
     #[test]
     fn zcat_to_stdout() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/z.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"content").unwrap();
         fs.close(h);
@@ -1291,7 +1291,7 @@ mod tests {
     // decode it.
     #[test]
     fn zcat_decompresses_real_deflate_gzip() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // ~6KB of highly redundant data so real DEFLATE has something
         // to compress (a stored-block implementation would produce an
         // output of the same size; a real implementation produces a
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn tar_create_and_extract() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/src").unwrap();
         let h = fs.open("/src/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"file a").unwrap();
@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn tar_list() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/f.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"data").unwrap();
         fs.close(h);
@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn tar_create_to_stdout_dash() {
         // `tar -cf - src` should write the archive bytes to stdout
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/src").unwrap();
         let h = fs.open("/src/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"file a").unwrap();
@@ -1403,7 +1403,7 @@ mod tests {
     #[test]
     fn tar_create_gzipped_to_stdout_dash() {
         // `tar -czf - src` should produce a gzip-wrapped tar on stdout
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/src").unwrap();
         let h = fs.open("/src/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"file a").unwrap();
@@ -1420,7 +1420,7 @@ mod tests {
     #[test]
     fn tar_extract_from_stdin_dash() {
         // Build a tar.gz in memory, then feed it through stdin with `tar -xzf -`
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/src").unwrap();
         let h = fs.open("/src/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"file a").unwrap();
@@ -1459,7 +1459,7 @@ mod tests {
 
     #[test]
     fn tar_gzipped_roundtrip() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/gz.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"gzipped content").unwrap();
         fs.close(h);
@@ -1543,13 +1543,13 @@ mod tests {
         cur.into_inner()
     }
 
-    fn run_unzip(argv: &[&str], fs: &mut MemoryFs) -> (i32, VecOutput) {
+    fn run_unzip(argv: &[&str], fs: &mut BackendFs) -> (i32, VecOutput) {
         run_util(util_unzip, argv, fs, "/")
     }
 
     #[test]
     fn unzip_deflated_entry() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Make the payload large and redundant so DEFLATE actually
         // compresses it — a stored entry would be the same size.
         let payload: Vec<u8> = (0..4096).map(|i| b'A' + (i % 26) as u8).collect();
@@ -1581,7 +1581,7 @@ mod tests {
     /// immune.
     #[test]
     fn unzip_with_prefixed_garbage_uses_central_directory() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut zip_data = Vec::new();
         // Fake binary stub that happens to contain bytes resembling
         // the PK\x03\x04 signature in the middle, then the real zip.
@@ -1621,7 +1621,7 @@ mod tests {
         }
         let zip_data = cur.into_inner();
 
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/multi.zip", OpenOptions::write()).unwrap();
         fs.write_file(h, &zip_data).unwrap();
         fs.close(h);
@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn unzip_stored() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let zip_data = make_stored_zip("hello.txt", b"Hello World!");
         let h = fs.open("/test.zip", OpenOptions::write()).unwrap();
         fs.write_file(h, &zip_data).unwrap();
@@ -1661,7 +1661,7 @@ mod tests {
 
     #[test]
     fn unzip_list() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let zip_data = make_stored_zip("data.csv", b"a,b,c\n1,2,3\n");
         let h = fs.open("/archive.zip", OpenOptions::write()).unwrap();
         fs.write_file(h, &zip_data).unwrap();
@@ -1677,7 +1677,7 @@ mod tests {
 
     #[test]
     fn unzip_to_dir() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let zip_data = make_stored_zip("readme.txt", b"README content");
         let h = fs.open("/pkg.zip", OpenOptions::write()).unwrap();
         fs.write_file(h, &zip_data).unwrap();
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn unzip_quiet() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let zip_data = make_stored_zip("file.txt", b"data");
         let h = fs.open("/q.zip", OpenOptions::write()).unwrap();
         fs.write_file(h, &zip_data).unwrap();
@@ -1713,7 +1713,7 @@ mod tests {
 
     #[test]
     fn unzip_missing_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, out) = run_unzip(&["unzip", "/nonexistent.zip"], &mut fs);
         assert_eq!(status, 1);
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1722,7 +1722,7 @@ mod tests {
 
     #[test]
     fn unzip_creates_dirs() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // ZIP entry with a path that includes a directory
         let zip_data = make_stored_zip("subdir/nested.txt", b"nested content");
         let h = fs.open("/dirs.zip", OpenOptions::write()).unwrap();
@@ -1754,7 +1754,7 @@ mod tests {
 
     #[test]
     fn tar_tf_lists_multiple_files() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/src").unwrap();
         let h = fs.open("/src/one.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"one").unwrap();
@@ -1777,7 +1777,7 @@ mod tests {
 
     #[test]
     fn tar_verbose_create() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/v.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"verbose").unwrap();
         fs.close(h);
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn tar_verbose_extract() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/v.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"data").unwrap();
         fs.close(h);
@@ -1811,7 +1811,7 @@ mod tests {
 
     #[test]
     fn tar_change_dir_create() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/mydir").unwrap();
         let h = fs.open("/mydir/f.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"content").unwrap();
@@ -1846,7 +1846,7 @@ mod tests {
 
     #[test]
     fn tar_nested_directories() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/nest").unwrap();
         fs.create_dir("/nest/sub").unwrap();
         let h = fs.open("/nest/sub/deep.txt", OpenOptions::write()).unwrap();
@@ -1879,7 +1879,7 @@ mod tests {
 
     #[test]
     fn gzip_keep_flag() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/kept.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"keep me").unwrap();
         fs.close(h);
@@ -1904,7 +1904,7 @@ mod tests {
 
     #[test]
     fn gzip_to_stdout() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/stdout.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"stdout data").unwrap();
         fs.close(h);
@@ -1925,7 +1925,7 @@ mod tests {
 
     #[test]
     fn gunzip_invalid_data() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/bad.gz", OpenOptions::write()).unwrap();
         fs.write_file(h, b"not gzip data at all").unwrap();
         fs.close(h);
@@ -1942,7 +1942,7 @@ mod tests {
 
     #[test]
     fn zcat_decompresses_to_stdout() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/zc.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"zcat content").unwrap();
         fs.close(h);
@@ -1961,7 +1961,7 @@ mod tests {
 
     #[test]
     fn unzip_overwrite() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Pre-create file with old content
         let h = fs.open("/ow.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"old content").unwrap();
@@ -1998,7 +1998,7 @@ mod tests {
 
     #[test]
     fn unzip_path_traversal_blocked() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Create a zip entry with path traversal
         let zip_data = make_stored_zip("../../etc/passwd", b"evil");
         let h = fs.open("/evil.zip", OpenOptions::write()).unwrap();
@@ -2023,7 +2023,7 @@ mod tests {
 
     #[test]
     fn unzip_directory_entries() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Create zip with a directory entry (name ends with /)
         let zip_data = make_stored_zip("mydir/", b"");
         let h = fs.open("/dirs.zip", OpenOptions::write()).unwrap();
@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn tar_corrupt_header() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Create garbage data that looks like a tar header but has invalid size
         let mut corrupt = vec![0u8; 512];
         corrupt[0..5].copy_from_slice(b"test\0"); // name

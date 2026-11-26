@@ -338,17 +338,17 @@ impl Default for UtilRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn make_fs_with_file(path: &str, content: &[u8]) -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_fs_with_file(path: &str, content: &[u8]) -> BackendFs {
+        let mut fs = BackendFs::new();
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, content).unwrap();
         fs.close(h);
         fs
     }
 
-    fn run_util(name: &str, argv: &[&str], fs: &mut MemoryFs) -> (i32, VecOutput) {
+    fn run_util(name: &str, argv: &[&str], fs: &mut BackendFs) -> (i32, VecOutput) {
         let registry = UtilRegistry::new();
         let mut output = VecOutput::default();
         let util = registry.get(name).unwrap();
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn cat_missing_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_util("cat", &["cat", "/nope.txt"], &mut fs);
         assert_eq!(status, 1);
     }
@@ -394,14 +394,14 @@ mod tests {
 
     #[test]
     fn mkdir_and_ls() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         run_util("mkdir", &["mkdir", "/newdir"], &mut fs);
         assert!(fs.stat("/newdir").unwrap().is_dir);
     }
 
     #[test]
     fn touch_creates_file() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         run_util("touch", &["touch", "/new.txt"], &mut fs);
         assert!(!fs.stat("/new.txt").unwrap().is_dir);
     }

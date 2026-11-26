@@ -3710,14 +3710,14 @@ fn flush_awk_redirects(ctx: &mut UtilContext<'_>, interp: &AwkInterpreter) {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
     fn run_awk(program: &str, input: &str) -> (i32, String, String) {
         run_awk_with_args(&["awk", program], input)
     }
 
     fn run_awk_with_args(argv: &[&str], input: &str) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let stdin_data = input.as_bytes();
         let status = {
@@ -3738,7 +3738,7 @@ mod tests {
     }
 
     fn run_awk_with_file(program: &str, path: &str, content: &str) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, content.as_bytes()).unwrap();
         fs.close(h);
@@ -4362,7 +4362,7 @@ mod tests {
         input_path: Option<(&str, &str)>,
         stdin: &str,
     ) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         // Write program file
         let h = fs.open(prog_path, OpenOptions::write()).unwrap();
         fs.write_file(h, prog_content.as_bytes()).unwrap();
@@ -4687,7 +4687,7 @@ mod tests {
 
     #[test]
     fn test_multi_file_processing() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h1 = fs.open("/file1.txt", OpenOptions::write()).unwrap();
         fs.write_file(h1, b"a\nb\n").unwrap();
         fs.close(h1);
@@ -5116,7 +5116,7 @@ END { print count }
 
     #[test]
     fn print_redirect_writes_file_not_stdout() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {

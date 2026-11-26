@@ -217,10 +217,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::VecOutput;
-    use wasmsh_fs::MemoryFs;
+    use wasmsh_fs::BackendFs;
 
     fn ctx_with_file<'a>(
-        fs: &'a mut MemoryFs,
+        fs: &'a mut BackendFs,
         out: &'a mut VecOutput,
         path: &str,
         contents: &[u8],
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn encode_text_only() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut out = VecOutput::default();
         let mut ctx = UtilContext {
             fs: &mut fs,
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn encode_file_part_sets_default_content_type_and_filename() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut out = VecOutput::default();
         let mut ctx = ctx_with_file(&mut fs, &mut out, "/data.bin", b"PAYLOAD");
         let parts = vec![parse_form_arg("file=@/data.bin", false).unwrap()];
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn encode_inline_part_has_no_filename() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut out = VecOutput::default();
         let mut ctx = ctx_with_file(&mut fs, &mut out, "/msg.txt", b"hi there");
         let parts = vec![parse_form_arg("text=</msg.txt", false).unwrap()];
@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn boundary_regenerated_when_part_body_would_collide() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut out = VecOutput::default();
         let mut ctx = UtilContext {
             fs: &mut fs,

@@ -1807,14 +1807,14 @@ fn day_of_week(year: u32, month: u32, day: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn make_fs() -> MemoryFs {
-        MemoryFs::new()
+    fn make_fs() -> BackendFs {
+        BackendFs::new()
     }
 
-    fn make_fs_with_file(path: &str, content: &[u8]) -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_fs_with_file(path: &str, content: &[u8]) -> BackendFs {
+        let mut fs = BackendFs::new();
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, content).unwrap();
         fs.close(h);
@@ -1824,7 +1824,7 @@ mod tests {
     fn run(
         f: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
     ) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
@@ -1850,7 +1850,7 @@ mod tests {
         f: fn(&mut UtilContext<'_>, &[&str]) -> i32,
         argv: &[&str],
         stdin: &[u8],
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
     ) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {

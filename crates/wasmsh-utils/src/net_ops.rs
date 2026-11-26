@@ -2843,7 +2843,7 @@ mod tests {
     use crate::VecOutput;
     use crate::{FixedClock, UtcDateTime};
     use std::cell::RefCell;
-    use wasmsh_fs::MemoryFs;
+    use wasmsh_fs::BackendFs;
 
     struct MockNetworkBackend {
         allowlist: HostAllowlist,
@@ -2898,7 +2898,7 @@ mod tests {
     }
 
     fn run_curl(argv: &[&str], backend: &dyn NetworkBackend) -> (i32, VecOutput) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let clock = FixedClock::new(
             UtcDateTime::from_calendar(2026, 1, 1, 0, 0, 0, 0)
@@ -2924,7 +2924,7 @@ mod tests {
     fn run_curl_with_fs(
         argv: &[&str],
         backend: &dyn NetworkBackend,
-        fs: &mut MemoryFs,
+        fs: &mut BackendFs,
     ) -> (i32, VecOutput) {
         let mut output = VecOutput::default();
         let clock = FixedClock::new(
@@ -2948,13 +2948,13 @@ mod tests {
         (status, output)
     }
 
-    fn seed_file(fs: &mut MemoryFs, path: &str, data: &[u8]) {
+    fn seed_file(fs: &mut BackendFs, path: &str, data: &[u8]) {
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, data).unwrap();
         fs.close(h);
     }
 
-    fn read_file(fs: &mut MemoryFs, path: &str) -> Vec<u8> {
+    fn read_file(fs: &mut BackendFs, path: &str) -> Vec<u8> {
         let h = fs.open(path, OpenOptions::read()).unwrap();
         let d = fs.read_file(h).unwrap();
         fs.close(h);
@@ -2965,7 +2965,7 @@ mod tests {
 
     #[test]
     fn curl_no_network() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -3031,7 +3031,7 @@ mod tests {
     #[test]
     fn curl_data_from_file_strips_newlines() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/body.txt", b"line1\nline2\r\n");
         let _ = run_curl_with_fs(
             &["curl", "-d", "@/body.txt", "http://example.com/api"],
@@ -3050,7 +3050,7 @@ mod tests {
     #[test]
     fn curl_data_binary_preserves_newlines() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/body.bin", b"line1\nline2\n");
         let _ = run_curl_with_fs(
             &[
@@ -3081,7 +3081,7 @@ mod tests {
     #[test]
     fn curl_data_urlencode_variants() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/msg.txt", b"hello world");
         let _ = run_curl_with_fs(
             &[
@@ -3123,7 +3123,7 @@ mod tests {
     #[test]
     fn curl_json_file_source() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/p.json", b"{\"ok\":true}");
         let _ = run_curl_with_fs(
             &["curl", "--json", "@/p.json", "http://example.com/api"],
@@ -3202,7 +3202,7 @@ mod tests {
     #[test]
     fn curl_dump_header_to_file() {
         let backend = mock_backend(b"BODY");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_curl_with_fs(
             &[
                 "curl",
@@ -3224,7 +3224,7 @@ mod tests {
     #[test]
     fn curl_remote_name_uses_url_basename() {
         let backend = mock_backend(b"DATA");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_curl_with_fs(
             &["curl", "-O", "http://example.com/path/foo.tgz"],
             &backend,
@@ -3241,7 +3241,7 @@ mod tests {
             "Content-Disposition".into(),
             "attachment; filename=\"../escape.bin\"".into(),
         ));
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_curl_with_fs(
             &["curl", "-O", "-J", "http://example.com/ignored"],
             &backend,
@@ -3255,7 +3255,7 @@ mod tests {
     #[test]
     fn curl_output_dir_and_create_dirs() {
         let backend = mock_backend(b"XYZ");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_curl_with_fs(
             &[
                 "curl",
@@ -3308,7 +3308,7 @@ mod tests {
     #[test]
     fn curl_form_file_part() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/payload.bin", b"PAY");
         let _ = run_curl_with_fs(
             &["curl", "-F", "up=@/payload.bin", "http://example.com/u"],
@@ -3534,7 +3534,7 @@ mod tests {
     #[test]
     fn curl_upload_file_puts_file_contents() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(&mut fs, "/big.bin", b"PAYLOAD");
         let _ = run_curl_with_fs(
             &["curl", "-T", "/big.bin", "http://example.com/put"],
@@ -3568,7 +3568,7 @@ mod tests {
     #[test]
     fn curl_cookie_from_file() {
         let backend = mock_backend(b"");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(
             &mut fs,
             "/cookies.txt",
@@ -3741,7 +3741,7 @@ mod tests {
     #[test]
     fn curl_netrc_file_supplies_basic_auth() {
         let backend = mock_backend(b"");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(
             &mut fs,
             "/creds.netrc",
@@ -3772,7 +3772,7 @@ mod tests {
     #[test]
     fn curl_netrc_default_entry_used_when_host_not_listed() {
         let backend = mock_backend(b"");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(
             &mut fs,
             "/creds.netrc",
@@ -3803,7 +3803,7 @@ mod tests {
     #[test]
     fn curl_user_beats_oauth_and_netrc() {
         let backend = mock_backend(b"");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(
             &mut fs,
             "/n.txt",
@@ -3890,7 +3890,7 @@ mod tests {
     #[test]
     fn curl_remote_name_all_writes_every_url_to_its_basename() {
         let backend = mock_backend(b"DATA");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, _) = run_curl_with_fs(
             &[
                 "curl",
@@ -3971,7 +3971,7 @@ mod tests {
     #[test]
     fn curl_config_file_supplies_options() {
         let backend = mock_backend(b"ok");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         seed_file(
             &mut fs,
             "/etc/curl.cfg",
@@ -3993,7 +3993,7 @@ mod tests {
             .response
             .headers
             .push(("X-Custom".into(), "the-value".into()));
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let (status, output) = run_curl_with_fs(
             &[
                 "curl",
@@ -4102,8 +4102,8 @@ mod tests {
 
     // ── wget parity ─────────────────────────────────────────────
 
-    fn run_wget(argv: &[&str], backend: &dyn NetworkBackend) -> (i32, VecOutput, MemoryFs) {
-        let mut fs = MemoryFs::new();
+    fn run_wget(argv: &[&str], backend: &dyn NetworkBackend) -> (i32, VecOutput, BackendFs) {
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -4626,7 +4626,7 @@ mod tests {
     #[test]
     fn wget_download_to_file() {
         let backend = mock_backend(b"downloaded data");
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {

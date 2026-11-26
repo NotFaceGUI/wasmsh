@@ -12,12 +12,14 @@ use std::io::Read;
 #[allow(unsafe_code, clippy::borrow_as_ptr)]
 mod emscripten_fs;
 mod memfs;
+mod mountfs;
 #[cfg(feature = "opfs")]
 mod opfs;
 
 #[cfg(feature = "emscripten")]
 pub use emscripten_fs::EmscriptenFs;
 pub use memfs::MemoryFs;
+pub use mountfs::{HostFsBridge, MountVfs};
 #[cfg(feature = "opfs")]
 pub use opfs::OpfsFs;
 
@@ -25,7 +27,7 @@ pub use opfs::OpfsFs;
 ///
 /// Resolves to the libc-backed [`EmscriptenFs`] when the `emscripten` feature
 /// is enabled and the target is `wasm32-unknown-emscripten`; otherwise
-/// [`MemoryFs`]. The feature gate keeps native `--all-features` builds working
+/// [`MountVfs`]. The feature gate keeps native `--all-features` builds working
 /// while letting the Pyodide embedding share the same libc/POSIX backend.
 #[cfg(all(
     feature = "emscripten",
@@ -40,7 +42,7 @@ pub type BackendFs = EmscriptenFs;
     target_arch = "wasm32",
     target_os = "emscripten"
 )))]
-pub type BackendFs = MemoryFs;
+pub type BackendFs = MountVfs;
 
 use thiserror::Error;
 

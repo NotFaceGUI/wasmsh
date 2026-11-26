@@ -1328,19 +1328,19 @@ mod tests {
     use super::*;
     use crate::helpers::read_text;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn make_fs() -> MemoryFs {
-        MemoryFs::new()
+    fn make_fs() -> BackendFs {
+        BackendFs::new()
     }
 
-    fn write_file(fs: &mut MemoryFs, path: &str, content: &str) {
+    fn write_file(fs: &mut BackendFs, path: &str, content: &str) {
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, content.as_bytes()).unwrap();
         fs.close(h);
     }
 
-    fn run_diff(fs: &mut MemoryFs, argv: &[&str]) -> (i32, String, String) {
+    fn run_diff(fs: &mut BackendFs, argv: &[&str]) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1361,7 +1361,7 @@ mod tests {
         )
     }
 
-    fn run_patch(fs: &mut MemoryFs, argv: &[&str], stdin: Option<&[u8]>) -> (i32, String, String) {
+    fn run_patch(fs: &mut BackendFs, argv: &[&str], stdin: Option<&[u8]>) -> (i32, String, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -1382,7 +1382,7 @@ mod tests {
         )
     }
 
-    fn read_file(fs: &mut MemoryFs, path: &str) -> String {
+    fn read_file(fs: &mut BackendFs, path: &str) -> String {
         read_text(fs, path).unwrap()
     }
 

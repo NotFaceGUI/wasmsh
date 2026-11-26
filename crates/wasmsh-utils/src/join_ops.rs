@@ -517,16 +517,16 @@ fn emit_unpairable(out: &mut String, rec: &Record, input: usize, opts: &JoinOpti
 mod tests {
     use super::*;
     use crate::VecOutput;
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn write(fs: &mut MemoryFs, path: &str, text: &str) {
+    fn write(fs: &mut BackendFs, path: &str, text: &str) {
         let h = fs.open(path, OpenOptions::write()).unwrap();
         fs.write_file(h, text.as_bytes()).unwrap();
         fs.close(h);
     }
 
     fn run(argv: &[&str], f1: &str, f2: &str) -> (i32, String, String) {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         write(&mut fs, "/f1", f1);
         write(&mut fs, "/f2", f2);
         let mut output = VecOutput::default();

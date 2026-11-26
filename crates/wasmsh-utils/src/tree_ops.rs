@@ -389,10 +389,10 @@ fn json_escape_into(buf: &mut String, s: &str) {
 mod tests {
     use super::*;
     use crate::{UtilContext, VecOutput};
-    use wasmsh_fs::{MemoryFs, OpenOptions, Vfs};
+    use wasmsh_fs::{BackendFs, OpenOptions, Vfs};
 
-    fn make_tree_fs() -> MemoryFs {
-        let mut fs = MemoryFs::new();
+    fn make_tree_fs() -> BackendFs {
+        let mut fs = BackendFs::new();
         fs.create_dir("/project").unwrap();
         fs.create_dir("/project/src").unwrap();
         let h = fs
@@ -419,7 +419,7 @@ mod tests {
         fs
     }
 
-    fn run_tree(argv: &[&str], fs: &mut MemoryFs, cwd: &str) -> (i32, String) {
+    fn run_tree(argv: &[&str], fs: &mut BackendFs, cwd: &str) -> (i32, String) {
         let mut output = VecOutput::default();
         let status = {
             let mut ctx = UtilContext {
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn tree_hidden_files() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/home").unwrap();
         let h = fs.open("/home/.hidden", OpenOptions::write()).unwrap();
         fs.write_file(h, b"").unwrap();
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn tree_json() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/d").unwrap();
         let h = fs.open("/d/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"hi").unwrap();
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn tree_box_drawing() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/root").unwrap();
         let h = fs.open("/root/a.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"").unwrap();
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn tree_not_a_dir() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         let h = fs.open("/file.txt", OpenOptions::write()).unwrap();
         fs.write_file(h, b"data").unwrap();
         fs.close(h);
@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn tree_single_dir_singular() {
-        let mut fs = MemoryFs::new();
+        let mut fs = BackendFs::new();
         fs.create_dir("/root").unwrap();
         fs.create_dir("/root/sub").unwrap();
         let h = fs.open("/root/sub/f.txt", OpenOptions::write()).unwrap();
