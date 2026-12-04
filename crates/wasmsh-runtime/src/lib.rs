@@ -6846,38 +6846,56 @@ impl WorkerRuntime {
         }
 
         let text = args[start..].join(" ");
-        let rendered = if interpret_escapes {
+        let mut output = if interpret_escapes {
             Self::process_streaming_echo_escapes(&text)
         } else {
-            text
+            text.into_bytes()
         };
-        let mut output = rendered.into_bytes();
         if !suppress_newline {
             output.push(b'\n');
         }
         output
     }
 
-    fn process_streaming_echo_escapes(text: &str) -> String {
+    fn process_streaming_echo_escapes(text: &str) -> Vec<u8> {
         let bytes = text.as_bytes();
-        let mut output = String::new();
+        let mut output = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 match bytes[i + 1] {
-                    b'n' => output.push('\n'),
-                    b't' => output.push('\t'),
-                    b'r' => output.push('\r'),
-                    b'\\' => output.push('\\'),
-                    other => {
-                        output.push('\\');
-                        output.push(other as char);
+                    b'n' => output.push(b'\n'),
+                    b't' => output.push(b'\t'),
+                    b'r' => output.push(b'\r'),
+                    b'a' => output.push(0x07),
+                    b'b' => output.push(0x08),
+                    b'\\' => output.push(b'\\'),
+                    b'0' => {
+                        let mut val: u8 = 0;
+                        let mut j = i + 2;
+                        let mut count = 0;
+                        while j < bytes.len() && count < 3 && (b'0'..=b'7').contains(&bytes[j]) {
+                            val = val.wrapping_mul(8).wrapping_add(bytes[j] - b'0');
+                            j += 1;
+                            count += 1;
+                        }
+                        output.push(val);
+                        i = j;
+                        continue;
+                    }
+                    _ => {
+                        output.push(b'\\');
+                        let len = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        output.extend_from_slice(&bytes[i + 1..i + 1 + len]);
+                        i += 1 + len;
+                        continue;
                     }
                 }
                 i += 2;
             } else {
-                output.push(bytes[i] as char);
-                i += 1;
+                let len = text[i..].chars().next().map_or(1, char::len_utf8);
+                output.extend_from_slice(&bytes[i..i + len]);
+                i += len;
             }
         }
         output
@@ -8923,8 +8941,12 @@ impl WorkerRuntime {
                     continue;
                 }
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            if let Some(ch) = expr[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         out
     }
@@ -10639,12 +10661,9 @@ impl WorkerRuntime {
                 item.patterns.iter().any(|pattern| {
                     let pat = wasmsh_expand::expand_word(pattern, &mut self.vm.state);
                     if nocasematch {
-                        glob_match_inner(
-                            pat.to_lowercase().as_bytes(),
-                            value.to_lowercase().as_bytes(),
-                        )
+                        glob_match_inner(&pat.to_lowercase(), &value.to_lowercase())
                     } else {
-                        glob_match_inner(pat.as_bytes(), value.as_bytes())
+                        glob_match_inner(&pat, &value)
                     }
                 })
             };
@@ -11941,21 +11960,26 @@ impl WorkerRuntime {
     fn parse_assoc_value(inner: &str, pos: &mut usize) -> String {
         let bytes = inner.as_bytes();
         match bytes.get(*pos).copied() {
-            Some(b'"') => Self::parse_double_quoted_assoc_value(bytes, pos),
-            Some(b'\'') => Self::parse_single_quoted_assoc_value(bytes, pos),
-            _ => Self::parse_unquoted_assoc_value(bytes, pos),
+            Some(b'"') => Self::parse_double_quoted_assoc_value(inner, pos),
+            Some(b'\'') => Self::parse_single_quoted_assoc_value(inner, pos),
+            _ => Self::parse_unquoted_assoc_value(inner, pos),
         }
     }
 
-    fn parse_double_quoted_assoc_value(bytes: &[u8], pos: &mut usize) -> String {
+    fn parse_double_quoted_assoc_value(inner: &str, pos: &mut usize) -> String {
+        let bytes = inner.as_bytes();
         let mut value = String::new();
         *pos += 1;
         while *pos < bytes.len() && bytes[*pos] != b'"' {
             if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
                 *pos += 1;
             }
-            value.push(bytes[*pos] as char);
-            *pos += 1;
+            if let Some(ch) = inner[*pos..].chars().next() {
+                value.push(ch);
+                *pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         if *pos < bytes.len() {
             *pos += 1;
@@ -11963,26 +11987,27 @@ impl WorkerRuntime {
         value
     }
 
-    fn parse_single_quoted_assoc_value(bytes: &[u8], pos: &mut usize) -> String {
-        let mut value = String::new();
+    fn parse_single_quoted_assoc_value(inner: &str, pos: &mut usize) -> String {
+        let bytes = inner.as_bytes();
         *pos += 1;
+        let start = *pos;
         while *pos < bytes.len() && bytes[*pos] != b'\'' {
-            value.push(bytes[*pos] as char);
             *pos += 1;
         }
+        let value = inner[start..*pos].to_string();
         if *pos < bytes.len() {
             *pos += 1;
         }
         value
     }
 
-    fn parse_unquoted_assoc_value(bytes: &[u8], pos: &mut usize) -> String {
-        let mut value = String::new();
+    fn parse_unquoted_assoc_value(inner: &str, pos: &mut usize) -> String {
+        let bytes = inner.as_bytes();
+        let start = *pos;
         while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
-            value.push(bytes[*pos] as char);
             *pos += 1;
         }
-        value
+        inner[start..*pos].to_string()
     }
 
     /// Maximum number of arguments after glob expansion.
@@ -12077,12 +12102,12 @@ impl WorkerRuntime {
     /// treats them literally. A protected backslash is doubled.
     fn escape_masked_metachars(pattern: &str, mask: &[bool]) -> String {
         let mut out = String::with_capacity(pattern.len());
-        for (i, b) in pattern.bytes().enumerate() {
+        for (i, ch) in pattern.char_indices() {
             let protected = mask.get(i).copied().unwrap_or(false);
-            if protected && matches!(b, b'*' | b'?' | b'[' | b'\\') {
+            if protected && matches!(ch, '*' | '?' | '[' | '\\') {
                 out.push('\\');
             }
-            out.push(b as char);
+            out.push(ch);
         }
         out
     }
@@ -14048,5 +14073,62 @@ mod tests {
 
         assert_eq!(get_stdout(&events), "old\nforce\n");
         assert!(get_stderr(&events).contains("cannot overwrite existing file"));
+    }
+
+    #[test]
+    fn utf8_paths_variables_globs_pipelines_and_regex_preserve_multibyte_text() {
+        let mut runtime = WorkerRuntime::new();
+        runtime.handle_command(HostCommand::Init {
+            step_budget: 0,
+            allowed_hosts: vec![],
+            network_policy: None,
+        });
+
+        let setup = runtime.handle_command(HostCommand::WriteFile {
+            path: "/附件目录/Y3xP8BW1-模板审计工作方案.txt".into(),
+            data: "中文内容第一行\n第二行模板\n".as_bytes().to_vec(),
+        });
+        assert_eq!(get_stderr(&setup), "");
+
+        // Double-quoted variable + Chinese path (exact XR regression scenario)
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "XR_SESSION_ATTACHMENTS=/附件目录\ncat \"$XR_SESSION_ATTACHMENTS/Y3xP8BW1-模板审计工作方案.txt\"".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(get_stdout(&events), "中文内容第一行\n第二行模板\n");
+
+        // Mixed-quoted glob with Chinese pattern segment
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "echo \"$XR_SESSION_ATTACHMENTS\"/*模板*.txt".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(
+            get_stdout(&events),
+            "/附件目录/Y3xP8BW1-模板审计工作方案.txt\n"
+        );
+
+        // Streaming echo -e | sed | cat pipeline with Chinese text
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "echo -e \"模板\\n审计\" | sed 's/./X/g' | cat".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(get_stdout(&events), "XX\nXX\n");
+
+        // Associative array with double-quoted, single-quoted, and unquoted Chinese values
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "declare -A map=([a]=\"中文值\" [b]='测试值' [c]=原值)\necho \"${map[a]}|${map[b]}|${map[c]}\"".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(get_stdout(&events), "中文值|测试值|原值\n");
+
+        // [[ =~ ]] regex captures and parameter expansions on Chinese strings
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "f=\"Y3xP8BW1-模板审计工作方案.docx\"\nif [[ \"$f\" =~ ^([A-Za-z0-9]+)-(.+)\\.docx$ ]]; then echo \"${BASH_REMATCH[1]}:${BASH_REMATCH[2]}\"; fi\necho \"${f##*-}|${f%.docx}|${f//模板/范本}|${#f}\"".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(
+            get_stdout(&events),
+            "Y3xP8BW1:模板审计工作方案\n模板审计工作方案.docx|Y3xP8BW1-模板审计工作方案|Y3xP8BW1-范本审计工作方案.docx|22\n"
+        );
     }
 }

@@ -584,17 +584,17 @@ pub(crate) fn read_input_bytes(
 
 /// Simple glob matching: `*` matches any sequence, `?` matches one char.
 pub(crate) fn simple_glob_match(pattern: &str, name: &str) -> bool {
-    let p = pattern.as_bytes();
-    let n = name.as_bytes();
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
     let mut pi = 0;
     let mut ni = 0;
     let mut star_p = usize::MAX;
     let mut star_n = 0;
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
             pi += 1;
             ni += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        } else if pi < p.len() && p[pi] == '*' {
             star_p = pi;
             star_n = ni;
             pi += 1;
@@ -606,7 +606,7 @@ pub(crate) fn simple_glob_match(pattern: &str, name: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()

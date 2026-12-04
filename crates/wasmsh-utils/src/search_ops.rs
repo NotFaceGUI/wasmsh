@@ -647,7 +647,7 @@ fn word_match_literal(haystack: &str, needle: &str) -> bool {
             return true;
         }
 
-        start = abs_pos + 1;
+        start = abs_pos + haystack[abs_pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -1702,5 +1702,11 @@ mod tests {
                 .any(|l| l.trim() == "sub" || l.trim() == "sub/deep"),
             "directory entries should not appear as matches: {out}"
         );
+    }
+
+    #[test]
+    fn rg_word_match_with_utf8_needle_does_not_panic() {
+        assert!(word_match_literal("a中 中", "中"));
+        assert!(!word_match_literal("a中b", "中"));
     }
 }

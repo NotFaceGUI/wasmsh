@@ -2618,7 +2618,10 @@ fn parse_combined_wget_flags(
                 }
                 return Ok(i);
             }
-            _ => return Err(format!("unknown option: -{}", flags.as_bytes()[j] as char)),
+            _ => {
+                let flag = flags[j..].chars().next().unwrap_or('?');
+                return Err(format!("unknown option: -{flag}"));
+            }
         }
         j += 1;
     }

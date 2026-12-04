@@ -216,7 +216,7 @@ fn builtin_echo(ctx: &mut BuiltinContext<'_>, argv: &[&str]) -> i32 {
     let text = args[start..].join(" ");
     if interpret_escapes {
         let processed = process_echo_escapes(&text);
-        ctx.output.stdout(processed.as_bytes());
+        ctx.output.stdout(&processed);
     } else {
         ctx.output.stdout(text.as_bytes());
     }
@@ -226,46 +226,52 @@ fn builtin_echo(ctx: &mut BuiltinContext<'_>, argv: &[&str]) -> i32 {
     0
 }
 
-/// Parse an octal escape `\0NNN` (up to 3 octal digits).
-fn parse_echo_octal(bytes: &[u8], mut i: usize) -> (char, usize) {
+/// Parse an octal escape `\0NNN` (up to 3 octal digits) into a single byte.
+fn parse_echo_octal(bytes: &[u8], mut i: usize) -> (u8, usize) {
     let mut val: u8 = 0;
     let mut count = 0;
     while i < bytes.len() && count < 3 && bytes[i] >= b'0' && bytes[i] <= b'7' {
-        val = val * 8 + (bytes[i] - b'0');
+        val = val.wrapping_mul(8).wrapping_add(bytes[i] - b'0');
         i += 1;
         count += 1;
     }
-    (val as char, i)
+    (val, i)
 }
 
-fn process_echo_escapes(s: &str) -> String {
-    let mut result = String::new();
+fn push_utf8_char_bytes(s: &str, bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> usize {
+    let len = s[pos..].chars().next().map_or(1, char::len_utf8);
+    out.extend_from_slice(&bytes[pos..pos + len]);
+    pos + len
+}
+
+fn process_echo_escapes(s: &str) -> Vec<u8> {
+    let mut result = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
-                b'n' => result.push('\n'),
-                b't' => result.push('\t'),
-                b'\\' => result.push('\\'),
-                b'a' => result.push('\x07'),
-                b'b' => result.push('\x08'),
-                b'r' => result.push('\r'),
+                b'n' => result.push(b'\n'),
+                b't' => result.push(b'\t'),
+                b'\\' => result.push(b'\\'),
+                b'a' => result.push(0x07),
+                b'b' => result.push(0x08),
+                b'r' => result.push(b'\r'),
                 b'0' => {
-                    let (ch, new_i) = parse_echo_octal(bytes, i + 2);
-                    result.push(ch);
+                    let (byte, new_i) = parse_echo_octal(bytes, i + 2);
+                    result.push(byte);
                     i = new_i;
                     continue;
                 }
                 _ => {
-                    result.push('\\');
-                    result.push(bytes[i + 1] as char);
+                    result.push(b'\\');
+                    i = push_utf8_char_bytes(s, bytes, i + 1, &mut result);
+                    continue;
                 }
             }
             i += 2;
         } else {
-            result.push(bytes[i] as char);
-            i += 1;
+            i = push_utf8_char_bytes(s, bytes, i, &mut result);
         }
     }
     result
@@ -296,38 +302,37 @@ fn builtin_printf(ctx: &mut BuiltinContext<'_>, argv: &[&str]) -> i32 {
     let format = argv[1];
     let args = &argv[2..];
     let mut arg_idx = 0;
-    let mut output = String::new();
-    let bytes = format.as_bytes();
+    let mut output = Vec::new();
 
     loop {
         let start_arg_idx = arg_idx;
-        printf_format_once(bytes, args, &mut arg_idx, &mut output);
+        printf_format_once(format, args, &mut arg_idx, &mut output);
         if arg_idx == start_arg_idx || arg_idx >= args.len() {
             break;
         }
     }
 
-    ctx.output.stdout(output.as_bytes());
+    ctx.output.stdout(&output);
     0
 }
 
 /// Process one pass of a printf format string.
-fn printf_format_once(bytes: &[u8], args: &[&str], arg_idx: &mut usize, output: &mut String) {
+fn printf_format_once(format: &str, args: &[&str], arg_idx: &mut usize, output: &mut Vec<u8>) {
+    let bytes = format.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'%' {
-                output.push('%');
+                output.push(b'%');
                 i += 2;
                 continue;
             }
             i += 1;
-            i = printf_format_spec(bytes, i, args, arg_idx, output);
+            i = printf_format_spec(format, bytes, i, args, arg_idx, output);
         } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i = printf_escape(bytes, i, output);
         } else {
-            output.push(bytes[i] as char);
-            i += 1;
+            i = push_utf8_char_bytes(format, bytes, i, output);
         }
     }
 }
@@ -355,7 +360,9 @@ fn printf_parse_flags(bytes: &[u8], mut i: usize) -> (bool, bool, usize) {
 fn printf_parse_digits(bytes: &[u8], mut i: usize) -> (usize, usize) {
     let mut value: usize = 0;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
-        value = value * 10 + (bytes[i] - b'0') as usize;
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as usize);
         i += 1;
     }
     (value, i)
@@ -375,11 +382,12 @@ fn printf_parse_precision(bytes: &[u8], mut i: usize) -> (Option<usize>, usize) 
 /// Parse and apply a single printf format specifier starting after the `%`.
 /// Returns the new position in the format byte string.
 fn printf_format_spec(
+    format: &str,
     bytes: &[u8],
     mut i: usize,
     args: &[&str],
     arg_idx: &mut usize,
-    output: &mut String,
+    output: &mut Vec<u8>,
 ) -> usize {
     let (left_align, zero_pad, pos) = printf_parse_flags(bytes, i);
     i = pos;
@@ -387,160 +395,150 @@ fn printf_format_spec(
     i = pos;
     let (precision, pos) = printf_parse_precision(bytes, i);
     i = pos;
-    if i >= bytes.len() {
-        output.push('%');
+    let Some(conv) = format[i..].chars().next() else {
+        output.push(b'%');
         return i;
-    }
-    let conv = bytes[i];
-    i += 1;
+    };
+    i += conv.len_utf8();
     let arg_str = args.get(*arg_idx).copied().unwrap_or("");
     let formatted = printf_convert(conv, arg_str, precision, arg_idx);
     printf_apply_width(output, &formatted, width, left_align, zero_pad);
     i
 }
 
-/// Convert a single printf format conversion character.
+/// Convert a single printf format conversion character into output bytes.
 fn printf_convert(
-    conv: u8,
+    conv: char,
     arg_str: &str,
     precision: Option<usize>,
     arg_idx: &mut usize,
-) -> String {
+) -> Vec<u8> {
     match conv {
-        b's' => {
+        's' => {
             *arg_idx += 1;
-            let s = precision.map_or(arg_str, |prec| {
-                if prec < arg_str.len() {
-                    &arg_str[..prec]
-                } else {
-                    arg_str
-                }
-            });
-            s.to_string()
+            let bytes = arg_str.as_bytes();
+            match precision {
+                Some(prec) if prec < bytes.len() => bytes[..prec].to_vec(),
+                _ => bytes.to_vec(),
+            }
         }
-        b'd' => {
+        'd' => {
             *arg_idx += 1;
-            arg_str.parse::<i64>().unwrap_or(0).to_string()
+            arg_str.parse::<i64>().unwrap_or(0).to_string().into_bytes()
         }
-        b'x' => {
+        'x' => {
             *arg_idx += 1;
-            format!("{:x}", arg_str.parse::<i64>().unwrap_or(0))
+            format!("{:x}", arg_str.parse::<i64>().unwrap_or(0)).into_bytes()
         }
-        b'o' => {
+        'o' => {
             *arg_idx += 1;
-            format!("{:o}", arg_str.parse::<i64>().unwrap_or(0))
+            format!("{:o}", arg_str.parse::<i64>().unwrap_or(0)).into_bytes()
         }
-        b'f' => {
+        'f' => {
             *arg_idx += 1;
             let val: f64 = arg_str.parse().unwrap_or(0.0);
             let prec = precision.unwrap_or(6);
-            format!("{val:.prec$}")
+            format!("{val:.prec$}").into_bytes()
         }
-        b'c' => {
+        'c' => {
             *arg_idx += 1;
             arg_str
                 .chars()
                 .next()
-                .map_or(String::new(), |c| c.to_string())
+                .map_or_else(Vec::new, |c| c.to_string().into_bytes())
         }
-        b'b' => {
+        'b' => {
             *arg_idx += 1;
             process_printf_backslash_escapes(arg_str)
         }
-        b'q' => {
+        'q' => {
             *arg_idx += 1;
-            shell_quote(arg_str)
+            shell_quote(arg_str).into_bytes()
         }
-        _ => format!("%{}", conv as char),
+        other => format!("%{other}").into_bytes(),
     }
 }
 
-/// Apply width and alignment to a formatted string.
+/// Apply width and alignment to a formatted byte slice.
 fn printf_apply_width(
-    output: &mut String,
-    formatted: &str,
+    output: &mut Vec<u8>,
+    formatted: &[u8],
     width: usize,
     left_align: bool,
     zero_pad: bool,
 ) {
     if width == 0 || formatted.len() >= width {
-        output.push_str(formatted);
+        output.extend_from_slice(formatted);
         return;
     }
 
-    let pad_char = if zero_pad && !left_align { '0' } else { ' ' };
+    let pad_byte = if zero_pad && !left_align { b'0' } else { b' ' };
     let padding = width - formatted.len();
     if left_align {
-        output.push_str(formatted);
-        push_repeated_char(output, ' ', padding);
+        output.extend_from_slice(formatted);
+        output.extend(std::iter::repeat_n(b' ', padding));
     } else {
-        push_repeated_char(output, pad_char, padding);
-        output.push_str(formatted);
-    }
-}
-
-fn push_repeated_char(output: &mut String, ch: char, count: usize) {
-    for _ in 0..count {
-        output.push(ch);
+        output.extend(std::iter::repeat_n(pad_byte, padding));
+        output.extend_from_slice(formatted);
     }
 }
 
 /// Process a backslash escape in a printf format string. Returns new position.
-fn printf_escape(bytes: &[u8], i: usize, output: &mut String) -> usize {
+fn printf_escape(bytes: &[u8], i: usize, output: &mut Vec<u8>) -> usize {
     match bytes[i + 1] {
         b'n' => {
-            output.push('\n');
+            output.push(b'\n');
             i + 2
         }
         b't' => {
-            output.push('\t');
+            output.push(b'\t');
             i + 2
         }
         b'\\' => {
-            output.push('\\');
+            output.push(b'\\');
             i + 2
         }
         b'r' => {
-            output.push('\r');
+            output.push(b'\r');
             i + 2
         }
         b'a' => {
-            output.push('\x07');
+            output.push(0x07);
             i + 2
         }
         b'b' => {
-            output.push('\x08');
+            output.push(0x08);
             i + 2
         }
         b'f' => {
-            output.push('\x0c');
+            output.push(0x0c);
             i + 2
         }
         b'v' => {
-            output.push('\x0b');
+            output.push(0x0b);
             i + 2
         }
         // `\NNN` — one to three octal digits, leading `0` not required.
         b'0'..=b'7' => {
-            let (ch, new_i) = parse_echo_octal(bytes, i + 1);
-            output.push(ch);
+            let (byte, new_i) = parse_echo_octal(bytes, i + 1);
+            output.push(byte);
             new_i
         }
         // `\xNN` — one or two hex digits.
         b'x' => {
-            let (ch, new_i) = parse_hex_escape(bytes, i + 2);
-            output.push(ch);
+            let (byte, new_i) = parse_hex_escape(bytes, i + 2);
+            output.push(byte);
             new_i
         }
         _ => {
-            output.push('\\');
+            output.push(b'\\');
             i + 1
         }
     }
 }
 
-/// Parse up to two hex digits after `\x`, returning `(char, new_index)`.
-fn parse_hex_escape(bytes: &[u8], mut i: usize) -> (char, usize) {
+/// Parse up to two hex digits after `\x`, returning `(byte, new_index)`.
+fn parse_hex_escape(bytes: &[u8], mut i: usize) -> (u8, usize) {
     let mut val: u8 = 0;
     let mut count = 0;
     while i < bytes.len() && count < 2 {
@@ -550,59 +548,59 @@ fn parse_hex_escape(bytes: &[u8], mut i: usize) -> (char, usize) {
             b'A'..=b'F' => bytes[i] - b'A' + 10,
             _ => break,
         };
-        val = val * 16 + digit;
+        val = val.wrapping_mul(16).wrapping_add(digit);
         i += 1;
         count += 1;
     }
-    (val as char, i)
+    (val, i)
 }
 
 /// Process backslash escape sequences for `%b` in printf.
-fn process_printf_backslash_escapes(s: &str) -> String {
-    let mut result = String::new();
+fn process_printf_backslash_escapes(s: &str) -> Vec<u8> {
+    let mut result = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
-                b'n' => result.push('\n'),
-                b't' => result.push('\t'),
-                b'\\' => result.push('\\'),
-                b'a' => result.push('\x07'),
-                b'b' => result.push('\x08'),
-                b'r' => result.push('\r'),
-                b'f' => result.push('\x0c'),
-                b'v' => result.push('\x0b'),
+                b'n' => result.push(b'\n'),
+                b't' => result.push(b'\t'),
+                b'\\' => result.push(b'\\'),
+                b'a' => result.push(0x07),
+                b'b' => result.push(0x08),
+                b'r' => result.push(b'\r'),
+                b'f' => result.push(0x0c),
+                b'v' => result.push(0x0b),
                 // `%b` octal has two forms: `\NNN` (up to 3 digits) and
                 // `\0NNN` (a leading `0` that does not count toward the three).
                 // So `\101` and `\0101` are both `A`, while `\010` is `\b`.
                 b'0' => {
-                    let (ch, new_i) = parse_echo_octal(bytes, i + 2);
-                    result.push(ch);
+                    let (byte, new_i) = parse_echo_octal(bytes, i + 2);
+                    result.push(byte);
                     i = new_i;
                     continue;
                 }
                 b'1'..=b'7' => {
-                    let (ch, new_i) = parse_echo_octal(bytes, i + 1);
-                    result.push(ch);
+                    let (byte, new_i) = parse_echo_octal(bytes, i + 1);
+                    result.push(byte);
                     i = new_i;
                     continue;
                 }
                 b'x' => {
-                    let (ch, new_i) = parse_hex_escape(bytes, i + 2);
-                    result.push(ch);
+                    let (byte, new_i) = parse_hex_escape(bytes, i + 2);
+                    result.push(byte);
                     i = new_i;
                     continue;
                 }
                 _ => {
-                    result.push('\\');
-                    result.push(bytes[i + 1] as char);
+                    result.push(b'\\');
+                    i = push_utf8_char_bytes(s, bytes, i + 1, &mut result);
+                    continue;
                 }
             }
             i += 2;
         } else {
-            result.push(bytes[i] as char);
-            i += 1;
+            i = push_utf8_char_bytes(s, bytes, i, &mut result);
         }
     }
     result
@@ -1580,10 +1578,11 @@ fn read_split_exact(input_text: &str, n: usize) -> (String, String) {
 /// Split for `-n` (at most N characters, stop at delimiter too).
 fn read_split_nchars(input_text: &str, n: usize, delimiter: char) -> (String, String, bool) {
     let mut chars = String::new();
+    let mut count = 0usize;
     let mut rest_start = 0;
     let mut reached_delimiter = false;
     for ch in input_text.chars() {
-        if chars.len() >= n {
+        if count >= n {
             break;
         }
         if ch == delimiter {
@@ -1591,20 +1590,19 @@ fn read_split_nchars(input_text: &str, n: usize, delimiter: char) -> (String, St
             break;
         }
         chars.push(ch);
+        count += 1;
         rest_start += ch.len_utf8();
     }
     // Skip the delimiter if present
-    if rest_start < input_text.len()
-        && input_text.as_bytes().get(rest_start) == Some(&(delimiter as u8))
-    {
-        rest_start += 1;
+    if input_text[rest_start..].starts_with(delimiter) {
+        rest_start += delimiter.len_utf8();
     }
     let rest = if rest_start < input_text.len() {
         &input_text[rest_start..]
     } else {
         ""
     };
-    let found = reached_delimiter || chars.chars().count() >= n;
+    let found = reached_delimiter || count >= n;
     (chars, rest.to_string(), found)
 }
 
@@ -2481,5 +2479,57 @@ mod tests {
             .contains("SIGSTOP: cannot trap this signal"));
         assert_eq!(state.get_var(trap_handler_var("KILL")), None);
         assert_eq!(state.get_var(trap_handler_var("STOP")), None);
+    }
+
+    #[test]
+    fn echo_e_preserves_utf8_and_escapes() {
+        let (status, sink) = run_builtin("echo", &["echo", "-e", "模板\\n审计\\中"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "模板\n审计\\中\n");
+
+        let (status, sink) = run_builtin("echo", &["echo", "-en", "\\0344\\0270\\0255"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "中");
+    }
+
+    #[test]
+    fn printf_preserves_utf8_and_precision_does_not_panic() {
+        let (status, sink) = run_builtin("printf", &["printf", "文件:%s\\n", "模板审计.docx"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "文件:模板审计.docx\n");
+
+        let (status, sink) = run_builtin(
+            "printf",
+            &["printf", "%b", "中文\\n测试\\中\\xe4\\xb8\\xad"],
+        );
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "中文\n测试\\中中");
+
+        // POSIX byte precision on multi-byte UTF-8 must not panic mid-codepoint.
+        let (status, sink) = run_builtin("printf", &["printf", "%.3s", "中文"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "中");
+
+        let (status, sink) = run_builtin("printf", &["printf", "%.2s", "中文"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout, "中".as_bytes()[..2]);
+
+        // Non-ASCII unknown conversion character must not split a codepoint.
+        let (status, sink) = run_builtin("printf", &["printf", "%中"]);
+        assert_eq!(status, 0);
+        assert_eq!(sink.stdout_str(), "%中");
+    }
+
+    #[test]
+    fn read_n_chars_and_utf8_delimiter_do_not_corrupt_or_panic() {
+        let (line, rest, found) = read_split_nchars("中文测试", 2, '\n');
+        assert_eq!(line, "中文");
+        assert_eq!(rest, "测试");
+        assert!(found);
+
+        let (line, rest, found) = read_split_nchars("你好，世界", 5, '，');
+        assert_eq!(line, "你好");
+        assert_eq!(rest, "世界");
+        assert!(found);
     }
 }

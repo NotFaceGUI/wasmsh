@@ -993,7 +993,7 @@ fn grep_regex_word_match(line: &str, re: &crate::regex_posix::Regex) -> bool {
     false
 }
 
-fn grep_find_match<'a>(line: &'a str, pattern: &str, flags: &GrepFlags) -> Option<&'a str> {
+fn grep_find_match(line: &str, pattern: &str, flags: &GrepFlags) -> Option<String> {
     let (l, p) = if flags.ignore_case {
         (line.to_lowercase(), pattern.to_lowercase())
     } else {
@@ -1011,12 +1011,21 @@ fn grep_find_match<'a>(line: &'a str, pattern: &str, flags: &GrepFlags) -> Optio
     grep_find_literal_match(line, &l, &p, flags.word_match)
 }
 
-fn grep_find_regex_match<'a>(
-    line: &'a str,
+fn grep_slice_match(line: &str, needle_line: &str, start: usize, end: usize) -> String {
+    if line.len() == needle_line.len() {
+        if let Some(s) = line.get(start..end) {
+            return s.to_string();
+        }
+    }
+    needle_line.get(start..end).unwrap_or("").to_string()
+}
+
+fn grep_find_regex_match(
+    line: &str,
     needle_line: &str,
     pattern: &str,
     flags: &GrepFlags,
-) -> Option<&'a str> {
+) -> Option<String> {
     let compiled = if flags.extended {
         crate::regex_posix::Regex::compile_ere(pattern)
     } else {
@@ -1026,21 +1035,21 @@ fn grep_find_regex_match<'a>(
     re.find_iter_offsets(needle_line)
         .into_iter()
         .find(|&(start, end)| !flags.word_match || word_boundaries_ok(needle_line, start, end))
-        .map(|(start, end)| &line[start..end])
+        .map(|(start, end)| grep_slice_match(line, needle_line, start, end))
 }
 
-fn grep_find_literal_match<'a>(
-    line: &'a str,
+fn grep_find_literal_match(
+    line: &str,
     needle_line: &str,
     pattern: &str,
     word_match: bool,
-) -> Option<&'a str> {
+) -> Option<String> {
     let start = needle_line.find(pattern)?;
     let end = start + pattern.len();
     if word_match && !word_boundaries_ok(needle_line, start, end) {
         return None;
     }
-    Some(&line[start..end])
+    Some(grep_slice_match(line, needle_line, start, end))
 }
 
 fn word_boundaries_ok(line: &str, start: usize, end: usize) -> bool {
@@ -1381,12 +1390,11 @@ pub(crate) struct SedSubstitute {
 }
 
 pub(crate) fn parse_sed_substitute(expr: &str) -> Option<SedSubstitute> {
-    if !expr.starts_with('s') || expr.len() < 4 {
-        return None;
-    }
-    let delim = expr.as_bytes()[1];
-    let rest = &expr[2..];
-    let parts: Vec<&str> = rest.split(delim as char).collect();
+    let after_s = expr.strip_prefix('s')?;
+    let mut chars = after_s.chars();
+    let delim = chars.next()?;
+    let rest = chars.as_str();
+    let parts: Vec<&str> = rest.split(delim).collect();
     if parts.len() < 2 {
         return None;
     }
@@ -4288,5 +4296,25 @@ mod tests {
         let (status, out, err) = run(util_sort, &["sort", "/s.txt"], &mut fs);
         assert_eq!(status, 0, "{err}");
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn utf8_sed_and_grep_do_not_panic() {
+        let mut fs = make_fs_with_file("/cn.txt", "模板审计\nİtest\n".as_bytes());
+        let (status, out, err) = run(util_sed, &["sed", "s/./X/g", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "XXXX\nXXXXX\n");
+
+        // Non-ASCII delimiter in sed s command must not panic.
+        assert!(parse_sed_substitute("s中甲中乙中").is_some());
+
+        // grep -o with `.` on UTF-8 and `-oi` on case-folding length change must not panic.
+        let (status, out, err) = run(util_grep, &["grep", "-o", ".", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.starts_with("模\n"));
+
+        let (status, out, err) = run(util_grep, &["grep", "-oi", "test", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "test\n");
     }
 }

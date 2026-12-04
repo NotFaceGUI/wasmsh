@@ -1,9 +1,10 @@
 //! Pattern matching primitives: regex (`=~`), glob, and extglob.
 //!
-//! These are pure byte/string pattern matchers with no runtime/state
+//! These are pure character-level pattern matchers with no runtime/state
 //! dependencies. They are deliberately self-contained to avoid pulling a
 //! regex crate into the `wasm32-unknown-unknown` and
-//! `wasm32-unknown-emscripten` builds.
+//! `wasm32-unknown-emscripten` builds, and operate on Unicode scalar values
+//! (`char`) so multi-byte UTF-8 text never slices mid-codepoint.
 //!
 //! Entry points:
 //! - [`regex_match_with_captures`] — bash `=~` with `BASH_REMATCH` captures.
@@ -32,6 +33,7 @@ fn has_regex_metachar(core: &str) -> bool {
         || core.contains('[')
         || core.contains('(')
         || core.contains('|')
+        || core.contains('\\')
 }
 
 /// Find match range for a literal pattern with anchoring.
@@ -57,12 +59,14 @@ pub(crate) fn regex_match_with_captures(text: &str, pattern: &str) -> Option<Vec
         return regex_match_literal_with_captures(text, core, anchored_start, anchored_end);
     }
 
-    regex_find_first_match(text, core, anchored_start, anchored_end)
+    let text_chars: Vec<char> = text.chars().collect();
+    let core_chars: Vec<char> = core.chars().collect();
+    regex_find_first_match(&text_chars, &core_chars, anchored_start, anchored_end)
 }
 
 fn regex_find_first_match(
-    text: &str,
-    core: &str,
+    text: &[char],
+    core: &[char],
     anchored_start: bool,
     anchored_end: bool,
 ) -> Option<Vec<String>> {
@@ -86,43 +90,36 @@ fn regex_match_literal_with_captures(
 }
 
 fn regex_match_from_start(
-    text: &str,
-    core: &str,
+    text: &[char],
+    core: &[char],
     anchored_end: bool,
     start: usize,
 ) -> Option<Vec<String>> {
     let mut group_caps: Vec<(usize, usize)> = Vec::new();
-    let end = regex_match_capturing(
-        text.as_bytes(),
-        start,
-        core.as_bytes(),
-        0,
-        anchored_end,
-        &mut group_caps,
-    )?;
+    let end = regex_match_capturing(text, start, core, 0, anchored_end, &mut group_caps)?;
     Some(regex_build_capture_list(text, start, end, &group_caps))
 }
 
 fn regex_build_capture_list(
-    text: &str,
+    text: &[char],
     start: usize,
     end: usize,
     group_caps: &[(usize, usize)],
 ) -> Vec<String> {
-    let mut result = vec![text[start..end].to_string()];
+    let mut result = vec![text[start..end].iter().collect()];
     for &(gs, ge) in group_caps {
-        result.push(text[gs..ge].to_string());
+        result.push(text[gs..ge].iter().collect());
     }
     result
 }
 
 /// Backtracking regex matcher with capture group support.
 /// Returns `Some(end_position)` on match, `None` on no match.
-/// `captures` accumulates (start, end) pairs for each parenthesized group.
+/// `captures` accumulates `(start, end)` char-index pairs for each parenthesized group.
 fn regex_match_capturing(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     pi: usize,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
@@ -131,7 +128,7 @@ fn regex_match_capturing(
         return regex_check_end(ti, text.len(), must_end);
     }
 
-    if pat[pi] == b'(' {
+    if pat[pi] == '(' {
         return regex_match_group(text, ti, pat, pi, must_end, captures);
     }
 
@@ -149,19 +146,19 @@ fn regex_check_end(ti: usize, text_len: usize, must_end: bool) -> Option<usize> 
 
 /// Handle a parenthesized group in the regex, dispatching by quantifier.
 fn regex_match_group(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     pi: usize,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
 ) -> Option<usize> {
-    let close = find_matching_paren_bytes(pat, pi + 1)?;
+    let close = find_matching_paren_chars(pat, pi + 1)?;
     let inner = &pat[pi + 1..close];
     let rest = &pat[close + 1..];
     let (quant, after_quant_offset) = parse_group_quantifier(pat, close);
     let after_quant = &pat[after_quant_offset..];
-    let alternatives = split_alternatives_bytes(inner);
+    let alternatives = split_alternatives_chars(inner);
 
     regex_dispatch_group_quant(
         text,
@@ -175,44 +172,44 @@ fn regex_match_group(
     )
 }
 
-fn parse_group_quantifier(pat: &[u8], close: usize) -> (u8, usize) {
+fn parse_group_quantifier(pat: &[char], close: usize) -> (Option<char>, usize) {
     if close + 1 < pat.len() {
         match pat[close + 1] {
-            q @ (b'*' | b'+' | b'?') => (q, close + 2),
-            _ => (0, close + 1),
+            q @ ('*' | '+' | '?') => (Some(q), close + 2),
+            _ => (None, close + 1),
         }
     } else {
-        (0, close + 1)
+        (None, close + 1)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn regex_dispatch_group_quant(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    rest: &[u8],
-    after_quant: &[u8],
+    rest: &[char],
+    after_quant: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
-    quant: u8,
+    alternatives: &[Vec<char>],
+    quant: Option<char>,
 ) -> Option<usize> {
     match quant {
-        b'+' => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 1),
-        b'*' => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 0),
-        b'?' => regex_match_group_opt(text, ti, after_quant, must_end, captures, alternatives),
+        Some('+') => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 1),
+        Some('*') => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 0),
+        Some('?') => regex_match_group_opt(text, ti, after_quant, must_end, captures, alternatives),
         _ => regex_match_group_exact(text, ti, rest, must_end, captures, alternatives),
     }
 }
 
 /// Match a group with repetition quantifier (+ or *).
 fn regex_match_group_rep(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    after: &[u8],
+    after: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
     min_reps: usize,
 ) -> Option<usize> {
     let save = captures.len();
@@ -238,13 +235,13 @@ fn regex_match_group_rep(
 
 #[allow(clippy::too_many_arguments)]
 fn regex_try_group_rep_at(
-    text: &[u8],
+    text: &[char],
     ti: usize,
     end_pos: usize,
-    after: &[u8],
+    after: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
     min_reps: usize,
     save: usize,
 ) -> Option<usize> {
@@ -258,12 +255,12 @@ fn regex_try_group_rep_at(
 
 /// Match a group with `?` quantifier (zero or one).
 fn regex_match_group_opt(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    after: &[u8],
+    after: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
 ) -> Option<usize> {
     let save = captures.len();
     // Try one
@@ -283,12 +280,12 @@ fn regex_match_group_opt(
 }
 
 fn regex_try_group_one_alt(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    after: &[u8],
+    after: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
     save: usize,
 ) -> Option<usize> {
     for alt in alternatives {
@@ -304,28 +301,39 @@ fn regex_try_group_one_alt(
 }
 
 fn regex_try_alt_then_continue(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    alt: &[u8],
-    after: &[u8],
+    alt: &[char],
+    after: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
     save: usize,
 ) -> Option<usize> {
-    let end = regex_try_match_at(text, ti, alt)?;
-    let final_end = regex_match_capturing(text, end, after, 0, must_end, captures)?;
-    captures.insert(save, (ti, end));
-    Some(final_end)
+    for end in (ti..=text.len()).rev() {
+        captures.truncate(save);
+        let mut inner_caps = Vec::new();
+        if regex_match_capturing(&text[..end], ti, alt, 0, true, &mut inner_caps) == Some(end) {
+            if let Some(final_end) = regex_match_capturing(text, end, after, 0, must_end, captures)
+            {
+                let trailing = captures.split_off(save);
+                captures.push((ti, end));
+                captures.extend(inner_caps);
+                captures.extend(trailing);
+                return Some(final_end);
+            }
+        }
+    }
+    None
 }
 
 /// Match a group exactly once (no quantifier).
 fn regex_match_group_exact(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    rest: &[u8],
+    rest: &[char],
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
 ) -> Option<usize> {
     regex_try_group_one_alt(
         text,
@@ -339,24 +347,22 @@ fn regex_match_group_exact(
 }
 
 /// Parse a quantifier after a regex element.
-fn parse_quantifier(pat: &[u8], pos: usize) -> (u8, usize) {
+fn parse_quantifier(pat: &[char], pos: usize) -> (Option<char>, usize) {
     if pos < pat.len() {
         match pat[pos] {
-            b'*' => (b'*', pos + 1),
-            b'+' => (b'+', pos + 1),
-            b'?' => (b'?', pos + 1),
-            _ => (0, pos),
+            q @ ('*' | '+' | '?') => (Some(q), pos + 1),
+            _ => (None, pos),
         }
     } else {
-        (0, pos)
+        (None, pos)
     }
 }
 
 /// Match a single regex element (not a group) with optional quantifier.
 fn regex_match_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     pi: usize,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
@@ -365,24 +371,24 @@ fn regex_match_elem(
     let (quant, after_quant) = parse_quantifier(pat, elem_end);
 
     match quant {
-        b'*' | b'+' => regex_match_repeated_elem(
+        Some(q @ ('*' | '+')) => regex_match_repeated_elem(
             text,
             ti,
             pat,
             after_quant,
-            quant,
+            q,
             must_end,
             captures,
             &matches_fn,
         ),
-        b'?' => {
+        Some('?') => {
             regex_match_optional_elem(text, ti, pat, after_quant, must_end, captures, &matches_fn)
         }
         _ => regex_match_single_elem(text, ti, pat, elem_end, must_end, captures, &matches_fn),
     }
 }
 
-fn count_regex_matches(text: &[u8], ti: usize, matches_fn: &dyn Fn(u8) -> bool) -> usize {
+fn count_regex_matches(text: &[char], ti: usize, matches_fn: &dyn Fn(char) -> bool) -> usize {
     let mut count = 0;
     while ti + count < text.len() && matches_fn(text[ti + count]) {
         count += 1;
@@ -390,17 +396,18 @@ fn count_regex_matches(text: &[u8], ti: usize, matches_fn: &dyn Fn(u8) -> bool) 
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn regex_match_repeated_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     after_quant: usize,
-    quant: u8,
+    quant: char,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    matches_fn: &dyn Fn(u8) -> bool,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
-    let min = usize::from(quant == b'+');
+    let min = usize::from(quant == '+');
     let count = count_regex_matches(text, ti, matches_fn);
     for c in (min..=count).rev() {
         if let Some(end) = regex_match_capturing(text, ti + c, pat, after_quant, must_end, captures)
@@ -412,13 +419,13 @@ fn regex_match_repeated_elem(
 }
 
 fn regex_match_optional_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     after_quant: usize,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    matches_fn: &dyn Fn(u8) -> bool,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
     if ti < text.len() && matches_fn(text[ti]) {
         if let Some(end) = regex_match_capturing(text, ti + 1, pat, after_quant, must_end, captures)
@@ -430,13 +437,13 @@ fn regex_match_optional_elem(
 }
 
 fn regex_match_single_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     elem_end: usize,
     must_end: bool,
     captures: &mut Vec<(usize, usize)>,
-    matches_fn: &dyn Fn(u8) -> bool,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
     if ti < text.len() && matches_fn(text[ti]) {
         regex_match_capturing(text, ti + 1, pat, elem_end, must_end, captures)
@@ -445,17 +452,12 @@ fn regex_match_single_elem(
     }
 }
 
-/// Try to match a simple pattern at a position, returning the end position if matched.
-fn regex_try_match_at(text: &[u8], start: usize, pattern: &[u8]) -> Option<usize> {
-    regex_try_match_inner(text, start, pattern, 0)
-}
-
 /// Inner helper to find end position of a pattern match.
-fn regex_try_match_inner(text: &[u8], ti: usize, pat: &[u8], pi: usize) -> Option<usize> {
+fn regex_try_match_inner(text: &[char], ti: usize, pat: &[char], pi: usize) -> Option<usize> {
     if pi >= pat.len() {
         return Some(ti);
     }
-    if pat[pi] == b'(' {
+    if pat[pi] == '(' {
         return regex_try_match_group(text, ti, pat, pi);
     }
     let (elem_end, matches_fn) = parse_regex_elem(pat, pi);
@@ -464,11 +466,11 @@ fn regex_try_match_inner(text: &[u8], ti: usize, pat: &[u8], pi: usize) -> Optio
 }
 
 /// Handle a group in `regex_try_match_inner`.
-fn regex_try_match_group(text: &[u8], ti: usize, pat: &[u8], pi: usize) -> Option<usize> {
-    let close = find_matching_paren_bytes(pat, pi + 1)?;
+fn regex_try_match_group(text: &[char], ti: usize, pat: &[char], pi: usize) -> Option<usize> {
+    let close = find_matching_paren_chars(pat, pi + 1)?;
     let inner = &pat[pi + 1..close];
     let rest = &pat[close + 1..];
-    let alternatives = split_alternatives_bytes(inner);
+    let alternatives = split_alternatives_chars(inner);
     for alt in &alternatives {
         if let Some(end) = regex_try_alt_and_rest(text, ti, alt, rest) {
             return Some(end);
@@ -477,37 +479,39 @@ fn regex_try_match_group(text: &[u8], ti: usize, pat: &[u8], pi: usize) -> Optio
     None
 }
 
-fn regex_try_alt_and_rest(text: &[u8], ti: usize, alt: &[u8], rest: &[u8]) -> Option<usize> {
+fn regex_try_alt_and_rest(text: &[char], ti: usize, alt: &[char], rest: &[char]) -> Option<usize> {
     let after_alt = regex_try_match_inner(text, ti, alt, 0)?;
     regex_try_match_inner(text, after_alt, rest, 0)
 }
 
 /// Apply quantifier logic for `regex_try_match_inner`.
 fn regex_try_apply_quant(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     elem_end: usize,
     after_quant: usize,
-    quant: u8,
-    matches_fn: &dyn Fn(u8) -> bool,
+    quant: Option<char>,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
     match quant {
-        b'*' | b'+' => regex_try_match_repeated_elem(text, ti, pat, after_quant, quant, matches_fn),
-        b'?' => regex_try_match_optional_elem(text, ti, pat, after_quant, matches_fn),
+        Some(q @ ('*' | '+')) => {
+            regex_try_match_repeated_elem(text, ti, pat, after_quant, q, matches_fn)
+        }
+        Some('?') => regex_try_match_optional_elem(text, ti, pat, after_quant, matches_fn),
         _ => regex_try_match_single_elem(text, ti, pat, elem_end, matches_fn),
     }
 }
 
 fn regex_try_match_repeated_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     after_quant: usize,
-    quant: u8,
-    matches_fn: &dyn Fn(u8) -> bool,
+    quant: char,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
-    let min = usize::from(quant == b'+');
+    let min = usize::from(quant == '+');
     let count = count_regex_matches(text, ti, matches_fn);
     for c in (min..=count).rev() {
         if let Some(end) = regex_try_match_inner(text, ti + c, pat, after_quant) {
@@ -518,11 +522,11 @@ fn regex_try_match_repeated_elem(
 }
 
 fn regex_try_match_optional_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     after_quant: usize,
-    matches_fn: &dyn Fn(u8) -> bool,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
     if ti < text.len() && matches_fn(text[ti]) {
         if let Some(end) = regex_try_match_inner(text, ti + 1, pat, after_quant) {
@@ -533,11 +537,11 @@ fn regex_try_match_optional_elem(
 }
 
 fn regex_try_match_single_elem(
-    text: &[u8],
+    text: &[char],
     ti: usize,
-    pat: &[u8],
+    pat: &[char],
     elem_end: usize,
-    matches_fn: &dyn Fn(u8) -> bool,
+    matches_fn: &dyn Fn(char) -> bool,
 ) -> Option<usize> {
     if ti < text.len() && matches_fn(text[ti]) {
         regex_try_match_inner(text, ti + 1, pat, elem_end)
@@ -546,12 +550,12 @@ fn regex_try_match_single_elem(
     }
 }
 
-/// Check if alternatives can be matched repeatedly to fill text[start..end].
+/// Check if alternatives can be matched repeatedly to fill `text[start..end]`.
 fn regex_match_group_repeated(
-    text: &[u8],
+    text: &[char],
     start: usize,
     end: usize,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
     min_reps: usize,
 ) -> bool {
     if start == end {
@@ -569,12 +573,12 @@ fn regex_match_group_repeated(
 }
 
 fn regex_group_repetition_matches(
-    text: &[u8],
+    text: &[char],
     start: usize,
     end: usize,
-    alternatives: &[Vec<u8>],
+    alternatives: &[Vec<char>],
     min_reps: usize,
-    alt: &[u8],
+    alt: &[char],
 ) -> bool {
     let Some(after) = regex_try_match_inner(text, start, alt, 0) else {
         return false;
@@ -588,18 +592,18 @@ fn regex_group_repetition_matches(
     regex_match_group_repeated(text, after, end, alternatives, min_reps.saturating_sub(1))
 }
 
-/// Find matching `)` for a `(` in a byte pattern, handling nesting.
-fn find_matching_paren_bytes(pat: &[u8], start: usize) -> Option<usize> {
+/// Find matching `)` for a `(` in a char pattern, handling nesting.
+fn find_matching_paren_chars(pat: &[char], start: usize) -> Option<usize> {
     let mut depth = 1;
     let mut i = start;
     while i < pat.len() {
-        if pat[i] == b'\\' {
+        if pat[i] == '\\' {
             i += 2;
             continue;
         }
-        if pat[i] == b'(' {
+        if pat[i] == '(' {
             depth += 1;
-        } else if pat[i] == b')' {
+        } else if pat[i] == ')' {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -610,207 +614,89 @@ fn find_matching_paren_bytes(pat: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Split a byte pattern by `|` at the top level (not inside nested parens).
-fn split_alternatives_bytes(pat: &[u8]) -> Vec<Vec<u8>> {
+/// Split a char pattern by `|` at the top level (not inside nested parens).
+fn split_alternatives_chars(pat: &[char]) -> Vec<Vec<char>> {
     let mut alternatives = Vec::new();
     let mut current = Vec::new();
     let mut depth = 0i32;
     let mut i = 0;
     while i < pat.len() {
-        if pat[i] == b'\\' && i + 1 < pat.len() {
+        if pat[i] == '\\' && i + 1 < pat.len() {
             current.push(pat[i]);
             current.push(pat[i + 1]);
             i += 2;
             continue;
         }
-        split_alt_classify_byte(pat[i], &mut depth, &mut current, &mut alternatives);
+        split_alt_classify_char(pat[i], &mut depth, &mut current, &mut alternatives);
         i += 1;
     }
     alternatives.push(current);
     alternatives
 }
 
-fn split_alt_classify_byte(
-    byte: u8,
+fn split_alt_classify_char(
+    ch: char,
     depth: &mut i32,
-    current: &mut Vec<u8>,
-    alternatives: &mut Vec<Vec<u8>>,
+    current: &mut Vec<char>,
+    alternatives: &mut Vec<Vec<char>>,
 ) {
-    match byte {
-        b'(' => {
+    match ch {
+        '(' => {
             *depth += 1;
-            current.push(byte);
+            current.push(ch);
         }
-        b')' => {
+        ')' => {
             *depth -= 1;
-            current.push(byte);
+            current.push(ch);
         }
-        b'|' if *depth == 0 => {
+        '|' if *depth == 0 => {
             alternatives.push(std::mem::take(current));
         }
         _ => {
-            current.push(byte);
+            current.push(ch);
         }
     }
-}
-
-/// Simple regex-like matching for `=~`.
-///
-/// Supports: `^prefix`, `suffix$`, `^exact$`, and literal substring match.
-/// This avoids pulling in a regex crate for wasm32.
-#[allow(dead_code)]
-fn simple_regex_match(text: &str, pattern: &str) -> bool {
-    let (core, anchored_start, anchored_end) = regex_strip_anchors(pattern);
-
-    if has_regex_metachar(core) {
-        return regex_like_match(text, pattern);
-    }
-
-    // Pure literal matching with anchoring
-    literal_match_range(text, core, anchored_start, anchored_end).is_some()
-}
-
-/// A simple regex-like matcher supporting: `.` (any char), `*` (zero or more of previous),
-/// `+` (one or more of previous), `?` (zero or one of previous), `^`, `$`,
-/// `[abc]` character classes, `(a|b)` alternation, and literal chars.
-/// This is intentionally limited but handles common bash `=~` patterns.
-#[allow(dead_code)]
-fn regex_like_match(text: &str, pattern: &str) -> bool {
-    let (core, anchored_start, anchored_end) = regex_strip_anchors(pattern);
-
-    if anchored_start {
-        regex_match_at(text, 0, core, anchored_end)
-    } else {
-        (0..=text.len()).any(|start| regex_match_at(text, start, core, anchored_end))
-    }
-}
-
-/// Try to match `core` pattern starting at byte position `start` in `text`.
-/// If `must_end` is true, the match must consume through end of `text`.
-#[allow(dead_code)]
-fn regex_match_at(text: &str, start: usize, core: &str, must_end: bool) -> bool {
-    let text_bytes = text.as_bytes();
-    let core_bytes = core.as_bytes();
-    regex_backtrack(text_bytes, start, core_bytes, 0, must_end)
-}
-
-/// Recursive backtracking regex matcher.
-#[allow(dead_code)]
-fn regex_backtrack(text: &[u8], ti: usize, pat: &[u8], pi: usize, must_end: bool) -> bool {
-    if pi >= pat.len() {
-        return if must_end { ti >= text.len() } else { true };
-    }
-
-    let (elem_end, matches_fn) = parse_regex_elem(pat, pi);
-    let (quant, after_quant) = parse_quantifier(pat, elem_end);
-
-    match quant {
-        b'*' => regex_backtrack_star(text, ti, pat, after_quant, must_end, &matches_fn),
-        b'+' => regex_backtrack_plus(text, ti, pat, after_quant, must_end, &matches_fn),
-        b'?' => regex_backtrack_optional(text, ti, pat, after_quant, must_end, &matches_fn),
-        _ => regex_backtrack_single(text, ti, pat, elem_end, must_end, &matches_fn),
-    }
-}
-
-fn regex_backtrack_star(
-    text: &[u8],
-    ti: usize,
-    pat: &[u8],
-    after_quant: usize,
-    must_end: bool,
-    matches_fn: &dyn Fn(u8) -> bool,
-) -> bool {
-    let mut count = 0;
-    loop {
-        if regex_backtrack(text, ti + count, pat, after_quant, must_end) {
-            return true;
-        }
-        if ti + count < text.len() && matches_fn(text[ti + count]) {
-            count += 1;
-        } else {
-            return false;
-        }
-    }
-}
-
-fn regex_backtrack_plus(
-    text: &[u8],
-    ti: usize,
-    pat: &[u8],
-    after_quant: usize,
-    must_end: bool,
-    matches_fn: &dyn Fn(u8) -> bool,
-) -> bool {
-    let count = count_regex_matches(text, ti, matches_fn);
-    (1..=count).any(|matched| regex_backtrack(text, ti + matched, pat, after_quant, must_end))
-}
-
-fn regex_backtrack_optional(
-    text: &[u8],
-    ti: usize,
-    pat: &[u8],
-    after_quant: usize,
-    must_end: bool,
-    matches_fn: &dyn Fn(u8) -> bool,
-) -> bool {
-    regex_backtrack(text, ti, pat, after_quant, must_end)
-        || (ti < text.len()
-            && matches_fn(text[ti])
-            && regex_backtrack(text, ti + 1, pat, after_quant, must_end))
-}
-
-fn regex_backtrack_single(
-    text: &[u8],
-    ti: usize,
-    pat: &[u8],
-    elem_end: usize,
-    must_end: bool,
-    matches_fn: &dyn Fn(u8) -> bool,
-) -> bool {
-    ti < text.len()
-        && matches_fn(text[ti])
-        && regex_backtrack(text, ti + 1, pat, elem_end, must_end)
 }
 
 /// Parse one regex element at position `pi`, return (`end_pos`, `match_fn`).
-/// An element is: `.`, `[class]`, `(alt)`, or a literal byte.
-fn parse_regex_elem(pat: &[u8], pi: usize) -> (usize, Box<dyn Fn(u8) -> bool>) {
+/// An element is: `.`, `[class]`, an escaped char, or a literal char.
+fn parse_regex_elem(pat: &[char], pi: usize) -> (usize, Box<dyn Fn(char) -> bool>) {
     match pat[pi] {
-        b'.' => (pi + 1, Box::new(|_: u8| true)),
-        b'[' => parse_regex_char_class(pat, pi),
-        b'\\' if pi + 1 < pat.len() => {
+        '.' => (pi + 1, Box::new(|_: char| true)),
+        '[' => parse_regex_char_class(pat, pi),
+        '\\' if pi + 1 < pat.len() => {
             let escaped = pat[pi + 1];
-            (pi + 2, Box::new(move |c: u8| c == escaped))
+            (pi + 2, Box::new(move |c: char| c == escaped))
         }
-        ch => (pi + 1, Box::new(move |c: u8| c == ch)),
+        ch => (pi + 1, Box::new(move |c: char| c == ch)),
     }
 }
 
-fn parse_regex_char_class(pat: &[u8], pi: usize) -> (usize, Box<dyn Fn(u8) -> bool>) {
+fn parse_regex_char_class(pat: &[char], pi: usize) -> (usize, Box<dyn Fn(char) -> bool>) {
     let mut i = pi + 1;
-    let negate = i < pat.len() && (pat[i] == b'^' || pat[i] == b'!');
+    let negate = i < pat.len() && (pat[i] == '^' || pat[i] == '!');
     if negate {
         i += 1;
     }
-    let mut chars = Vec::new();
-    while i < pat.len() && pat[i] != b']' {
-        if i + 2 < pat.len() && pat[i + 1] == b'-' {
-            chars.extend(pat[i]..=pat[i + 2]);
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    while i < pat.len() && pat[i] != ']' {
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            ranges.push((pat[i], pat[i + 2]));
             i += 3;
         } else {
-            chars.push(pat[i]);
+            ranges.push((pat[i], pat[i]));
             i += 1;
         }
     }
     let end = if i < pat.len() { i + 1 } else { i };
     (
         end,
-        Box::new(move |c: u8| regex_char_class_matches(&chars, negate, c)),
+        Box::new(move |c: char| regex_char_class_matches(&ranges, negate, c)),
     )
 }
 
-fn regex_char_class_matches(chars: &[u8], negate: bool, c: u8) -> bool {
-    let found = chars.contains(&c);
+fn regex_char_class_matches(ranges: &[(char, char)], negate: bool, c: char) -> bool {
+    let found = ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
     if negate {
         !found
     } else {
@@ -820,27 +706,27 @@ fn regex_char_class_matches(chars: &[u8], negate: bool, c: u8) -> bool {
 
 /// Match a glob character class `[...]` at position `pi` (just past the `[`).
 /// Returns `(new_pi, matched)` where `new_pi` is past the `]`.
-fn glob_match_char_class(pattern: &[u8], mut pi: usize, ch: u8) -> (usize, bool) {
-    let negate = pi < pattern.len() && (pattern[pi] == b'!' || pattern[pi] == b'^');
+fn glob_match_char_class(pattern: &[char], mut pi: usize, ch: char) -> (usize, bool) {
+    let negate = pi < pattern.len() && (pattern[pi] == '!' || pattern[pi] == '^');
     if negate {
         pi += 1;
     }
     let mut matched = false;
     let mut first = true;
-    while pi < pattern.len() && (first || pattern[pi] != b']') {
+    while pi < pattern.len() && (first || pattern[pi] != ']') {
         first = false;
         let (next_pi, item_matched) = glob_match_char_class_item(pattern, pi, ch);
         matched |= item_matched;
         pi = next_pi;
     }
-    if pi < pattern.len() && pattern[pi] == b']' {
+    if pi < pattern.len() && pattern[pi] == ']' {
         pi += 1;
     }
     (pi, matched != negate)
 }
 
-fn glob_match_char_class_item(pattern: &[u8], pi: usize, ch: u8) -> (usize, bool) {
-    if pi + 2 < pattern.len() && pattern[pi + 1] == b'-' {
+fn glob_match_char_class_item(pattern: &[char], pi: usize, ch: char) -> (usize, bool) {
+    if pi + 2 < pattern.len() && pattern[pi + 1] == '-' {
         let lo = pattern[pi];
         let hi = pattern[pi + 2];
         return (pi + 3, ch >= lo && ch <= hi);
@@ -855,21 +741,21 @@ enum GlobPatternStep {
     Mismatch,
 }
 
-fn glob_step(pattern: &[u8], pi: usize, ch: u8) -> GlobPatternStep {
+fn glob_step(pattern: &[char], pi: usize, ch: char) -> GlobPatternStep {
     if pi >= pattern.len() {
         return GlobPatternStep::Mismatch;
     }
 
     match pattern[pi] {
-        b'?' => GlobPatternStep::Consume(pi + 1),
-        b'*' => GlobPatternStep::Star,
-        b'[' => {
+        '?' => GlobPatternStep::Consume(pi + 1),
+        '*' => GlobPatternStep::Star,
+        '[' => {
             let (new_pi, matched) = glob_match_char_class(pattern, pi + 1, ch);
             GlobPatternStep::Class(new_pi, matched)
         }
-        // A backslash quotes the next pattern byte, so `\*` matches a literal
+        // A backslash quotes the next pattern char, so `\*` matches a literal
         // asterisk. A trailing backslash stands for itself.
-        b'\\' if pi + 1 < pattern.len() => {
+        '\\' if pi + 1 < pattern.len() => {
             if pattern[pi + 1] == ch {
                 GlobPatternStep::Consume(pi + 2)
             } else {
@@ -892,10 +778,16 @@ fn glob_backtrack(pi: &mut usize, ni: &mut usize, star_pi: usize, star_ni: &mut 
     true
 }
 
-/// Core glob pattern matching (byte-level).
+/// Core glob pattern matching (character-level).
 ///
 /// Supports `*` (any sequence), `?` (one char), and `[abc]` (character class).
-pub(crate) fn glob_match_inner(pattern: &[u8], name: &[u8]) -> bool {
+pub(crate) fn glob_match_inner(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    glob_match_chars(&p, &n)
+}
+
+fn glob_match_chars(pattern: &[char], name: &[char]) -> bool {
     let mut pi = 0;
     let mut ni = 0;
     let mut star_pi = usize::MAX;
@@ -921,7 +813,7 @@ pub(crate) fn glob_match_inner(pattern: &[u8], name: &[u8]) -> bool {
     }
 
     // Consume trailing stars
-    while pi < pattern.len() && pattern[pi] == b'*' {
+    while pi < pattern.len() && pattern[pi] == '*' {
         pi += 1;
     }
 
@@ -937,7 +829,7 @@ pub(crate) fn glob_match_ext(pattern: &str, name: &str, dotglob: bool, extglob: 
     if extglob && has_extglob_pattern(pattern) {
         return extglob_match(pattern, name);
     }
-    glob_match_inner(pattern.as_bytes(), name.as_bytes())
+    glob_match_inner(pattern, name)
 }
 
 /// Check if a pattern contains extglob operators: `?(`, `*(`, `+(`, `@(`, `!(`.
@@ -956,13 +848,15 @@ pub(crate) fn has_extglob_pattern(pattern: &str) -> bool {
 /// Supports: `?(pat|pat)`, `*(pat|pat)`, `+(pat|pat)`, `@(pat|pat)`, `!(pat|pat)`.
 /// Non-extglob portions are handled by regular glob matching.
 pub fn extglob_match(pattern: &str, name: &str) -> bool {
-    extglob_match_recursive(pattern.as_bytes(), name.as_bytes())
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    extglob_match_recursive(&p, &n)
 }
 
-fn extglob_match_recursive(pattern: &[u8], name: &[u8]) -> bool {
+fn extglob_match_recursive(pattern: &[char], name: &[char]) -> bool {
     // Find the first extglob operator
     let Some((pi, op, close)) = find_extglob_operator(pattern) else {
-        return glob_match_inner(pattern, name);
+        return glob_match_chars(pattern, name);
     };
 
     let open = pi + 2;
@@ -971,21 +865,21 @@ fn extglob_match_recursive(pattern: &[u8], name: &[u8]) -> bool {
     let suffix = &pattern[close + 1..];
 
     match op {
-        b'@' | b'?' => extglob_match_at_or_opt(op, prefix, &alternatives, suffix, name),
-        b'*' => extglob_star(prefix, &alternatives, suffix, name, 0),
-        b'+' => extglob_plus(prefix, &alternatives, suffix, name, 0),
-        b'!' => extglob_match_negate(prefix, &alternatives, suffix, name),
+        '@' | '?' => extglob_match_at_or_opt(op, prefix, &alternatives, suffix, name),
+        '*' => extglob_star(prefix, &alternatives, suffix, name, 0),
+        '+' => extglob_plus(prefix, &alternatives, suffix, name, 0),
+        '!' => extglob_match_negate(prefix, &alternatives, suffix, name),
         _ => unreachable!(),
     }
 }
 
 /// Find the first extglob operator in a pattern, returning (position, operator, `close_paren`).
-fn find_extglob_operator(pattern: &[u8]) -> Option<(usize, u8, usize)> {
+fn find_extglob_operator(pattern: &[char]) -> Option<(usize, char, usize)> {
     let mut pi = 0;
     while pi < pattern.len() {
         if pi + 1 < pattern.len()
-            && pattern[pi + 1] == b'('
-            && matches!(pattern[pi], b'?' | b'*' | b'+' | b'@' | b'!')
+            && pattern[pi + 1] == '('
+            && matches!(pattern[pi], '?' | '*' | '+' | '@' | '!')
         {
             if let Some(close) = find_matching_paren(pattern, pi + 2) {
                 return Some((pi, pattern[pi], close));
@@ -997,7 +891,7 @@ fn find_extglob_operator(pattern: &[u8]) -> Option<(usize, u8, usize)> {
 }
 
 /// Build a combined pattern from prefix + alt + suffix.
-fn build_combined(prefix: &[u8], mid: &[u8], suffix: &[u8]) -> Vec<u8> {
+fn build_combined(prefix: &[char], mid: &[char], suffix: &[char]) -> Vec<char> {
     let mut combined = Vec::with_capacity(prefix.len() + mid.len() + suffix.len());
     combined.extend_from_slice(prefix);
     combined.extend_from_slice(mid);
@@ -1007,14 +901,14 @@ fn build_combined(prefix: &[u8], mid: &[u8], suffix: &[u8]) -> Vec<u8> {
 
 /// Handle `@(...)` (exactly one) and `?(...)` (zero or one) extglob patterns.
 fn extglob_match_at_or_opt(
-    op: u8,
-    prefix: &[u8],
-    alternatives: &[Vec<u8>],
-    suffix: &[u8],
-    name: &[u8],
+    op: char,
+    prefix: &[char],
+    alternatives: &[Vec<char>],
+    suffix: &[char],
+    name: &[char],
 ) -> bool {
     // For `?`, try zero first
-    if op == b'?' && extglob_match_recursive(&build_combined(prefix, &[], suffix), name) {
+    if op == '?' && extglob_match_recursive(&build_combined(prefix, &[], suffix), name) {
         return true;
     }
     // Try each alternative exactly once
@@ -1028,26 +922,26 @@ fn extglob_match_at_or_opt(
 
 /// Handle `!(...)` extglob pattern: matches if no alternative matches.
 fn extglob_match_negate(
-    prefix: &[u8],
-    alternatives: &[Vec<u8>],
-    suffix: &[u8],
-    name: &[u8],
+    prefix: &[char],
+    alternatives: &[Vec<char>],
+    suffix: &[char],
+    name: &[char],
 ) -> bool {
     for alt in alternatives {
         if extglob_match_recursive(&build_combined(prefix, alt, suffix), name) {
             return false;
         }
     }
-    let wildcard = build_combined(prefix, b"*", suffix);
-    glob_match_inner(&wildcard, name)
+    let wildcard = build_combined(prefix, &['*'], suffix);
+    glob_match_chars(&wildcard, name)
 }
 
 /// Try zero or more repetitions of alternatives for `*(...)`.
 fn extglob_star(
-    prefix: &[u8],
-    alternatives: &[Vec<u8>],
-    suffix: &[u8],
-    name: &[u8],
+    prefix: &[char],
+    alternatives: &[Vec<char>],
+    suffix: &[char],
+    name: &[char],
     depth: u32,
 ) -> bool {
     if depth > 20 {
@@ -1062,10 +956,10 @@ fn extglob_star(
 }
 
 fn extglob_try_extend(
-    prefix: &[u8],
-    alternatives: &[Vec<u8>],
-    suffix: &[u8],
-    name: &[u8],
+    prefix: &[char],
+    alternatives: &[Vec<char>],
+    suffix: &[char],
+    name: &[char],
     depth: u32,
 ) -> bool {
     let prefix_len = prefix.len();
@@ -1082,10 +976,10 @@ fn extglob_try_extend(
 
 /// Try one or more repetitions of alternatives for `+(...)`.
 fn extglob_plus(
-    prefix: &[u8],
-    alternatives: &[Vec<u8>],
-    suffix: &[u8],
-    name: &[u8],
+    prefix: &[char],
+    alternatives: &[Vec<char>],
+    suffix: &[char],
+    name: &[char],
     depth: u32,
 ) -> bool {
     if depth > 20 {
@@ -1101,13 +995,13 @@ fn extglob_plus(
 }
 
 /// Find the matching `)` for a `(` at position `open` (character after `(`).
-fn find_matching_paren(pattern: &[u8], open: usize) -> Option<usize> {
+fn find_matching_paren(pattern: &[char], open: usize) -> Option<usize> {
     let mut depth: u32 = 1;
     let mut i = open;
     while i < pattern.len() {
-        if pattern[i] == b'(' {
+        if pattern[i] == '(' {
             depth += 1;
-        } else if pattern[i] == b')' {
+        } else if pattern[i] == ')' {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -1119,23 +1013,57 @@ fn find_matching_paren(pattern: &[u8], open: usize) -> Option<usize> {
 }
 
 /// Split alternatives by `|` at the top level (not inside nested parens).
-fn split_alternatives(pat: &[u8]) -> Vec<Vec<u8>> {
+fn split_alternatives(pat: &[char]) -> Vec<Vec<char>> {
     let mut result = Vec::new();
     let mut current = Vec::new();
     let mut depth: u32 = 0;
-    for &b in pat {
-        if b == b'(' {
+    for &c in pat {
+        if c == '(' {
             depth += 1;
-            current.push(b);
-        } else if b == b')' {
+            current.push(c);
+        } else if c == ')' {
             depth -= 1;
-            current.push(b);
-        } else if b == b'|' && depth == 0 {
+            current.push(c);
+        } else if c == '|' && depth == 0 {
             result.push(std::mem::take(&mut current));
         } else {
-            current.push(b);
+            current.push(c);
         }
     }
     result.push(current);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_regex_captures_do_not_panic() {
+        assert_eq!(
+            regex_match_with_captures("中文", "."),
+            Some(vec!["中".to_string()])
+        );
+        assert_eq!(
+            regex_match_with_captures("Y3xP8BW1-模板审计工作方案.docx", r"^([A-Za-z0-9]+)-(.+)\.docx$"),
+            Some(vec![
+                "Y3xP8BW1-模板审计工作方案.docx".to_string(),
+                "Y3xP8BW1".to_string(),
+                "模板审计工作方案".to_string(),
+            ])
+        );
+        assert_eq!(
+            regex_match_with_captures("模板", "^(..)$"),
+            Some(vec!["模板".to_string(), "模板".to_string()])
+        );
+    }
+
+    #[test]
+    fn utf8_glob_and_extglob_match_characters() {
+        assert!(glob_match_inner("模板?.docx", "模板甲.docx"));
+        assert!(!glob_match_inner("模板?.docx", "模板甲乙.docx"));
+        assert!(glob_match_inner("[中文].txt", "中.txt"));
+        assert!(extglob_match("模板@(审计|报告).docx", "模板审计.docx"));
+        assert!(!extglob_match("模板@(审计|报告).docx", "模板方案.docx"));
+    }
 }

@@ -78,11 +78,11 @@ fn streaming_grep_match_pattern(line: &str, pattern: &str, flags: &StreamingGrep
     streaming_grep_match_single(&line_cmp, &pattern_cmp, flags)
 }
 
-fn streaming_grep_find_match<'a>(
-    line: &'a str,
+fn streaming_grep_find_match(
+    line: &str,
     pattern: &str,
     flags: &StreamingGrepFlags,
-) -> Option<&'a str> {
+) -> Option<String> {
     let (line_cmp, pattern_cmp) = if flags.ignore_case {
         (line.to_lowercase(), pattern.to_lowercase())
     } else {
@@ -97,10 +97,21 @@ fn streaming_grep_find_match<'a>(
         if end < line_cmp.len() && line_cmp.as_bytes()[end].is_ascii_alphanumeric() {
             return None;
         }
-        Some(&line[start..start + pattern_cmp.len()])
+        let matched = if line_cmp.len() == line.len() {
+            line.get(start..end).unwrap_or(&line_cmp[start..end])
+        } else {
+            &line_cmp[start..end]
+        };
+        Some(matched.to_string())
     } else {
         let idx = line_cmp.find(&pattern_cmp)?;
-        Some(&line[idx..idx + pattern_cmp.len()])
+        let end = idx + pattern_cmp.len();
+        let matched = if line_cmp.len() == line.len() {
+            line.get(idx..end).unwrap_or(&line_cmp[idx..end])
+        } else {
+            &line_cmp[idx..end]
+        };
+        Some(matched.to_string())
     }
 }
 

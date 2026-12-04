@@ -31,16 +31,13 @@ fn parse_word_part(
     match bytes[*pos] {
         b'\'' => parse_single_quoted_part(text, bytes, pos, lit, parts),
         b'"' => parse_double_quoted_part(text, pos, lit, parts),
-        b'\\' => parse_escaped_literal(bytes, pos, lit),
+        b'\\' => parse_escaped_literal(text, bytes, pos, lit),
         b'$' => parse_dollar_part(text, bytes, pos, lit, parts),
-        b'`' => parse_backtick_part(bytes, pos, lit, parts),
+        b'`' => parse_backtick_part(text, bytes, pos, lit, parts),
         b'<' | b'>' if bytes.get(*pos + 1) == Some(&b'(') => {
             parse_process_subst(text, bytes, pos, lit, parts);
         }
-        _ => {
-            lit.push(bytes[*pos] as char);
-            *pos += 1;
-        }
+        _ => push_next_char(text, pos, lit),
     }
 }
 
@@ -48,7 +45,13 @@ fn parse_word_part(
 /// part carrying the inner source. Backslashes escape `` ` ``, `$`, and `\`
 /// inside the backticks; those escape characters are consumed here so the
 /// runtime sees plain shell source.
-fn parse_backtick_part(bytes: &[u8], pos: &mut usize, lit: &mut String, parts: &mut Vec<WordPart>) {
+fn parse_backtick_part(
+    text: &str,
+    bytes: &[u8],
+    pos: &mut usize,
+    lit: &mut String,
+    parts: &mut Vec<WordPart>,
+) {
     flush(lit, parts);
     *pos += 1; // opening backtick
     let mut inner = String::new();
@@ -66,10 +69,7 @@ fn parse_backtick_part(bytes: &[u8], pos: &mut usize, lit: &mut String, parts: &
                 inner.push(bytes[*pos + 1] as char);
                 *pos += 2;
             }
-            b => {
-                inner.push(b as char);
-                *pos += 1;
-            }
+            _ => push_next_char(text, pos, &mut inner),
         }
     }
     parts.push(WordPart::CommandSubstitution(inner.into()));
@@ -105,7 +105,7 @@ fn parse_double_quoted_part(
     parts.push(WordPart::DoubleQuoted(parse_double_quoted(text, pos)));
 }
 
-fn parse_escaped_literal(bytes: &[u8], pos: &mut usize, lit: &mut String) {
+fn parse_escaped_literal(text: &str, bytes: &[u8], pos: &mut usize, lit: &mut String) {
     *pos += 1;
     if *pos >= bytes.len() {
         return;
@@ -118,8 +118,7 @@ fn parse_escaped_literal(bytes: &[u8], pos: &mut usize, lit: &mut String) {
         *pos += 1;
         return;
     }
-    lit.push(bytes[*pos] as char);
-    *pos += 1;
+    push_next_char(text, pos, lit);
 }
 
 fn parse_dollar_part(
@@ -153,7 +152,7 @@ fn parse_dollar_part(
 
 /// Handle a backslash inside a double-quoted string.
 /// In double quotes, `\` only escapes `$`, `` ` ``, `"`, `\`, and newline.
-fn dq_backslash(bytes: &[u8], pos: &mut usize, lit: &mut String) {
+fn dq_backslash(text: &str, bytes: &[u8], pos: &mut usize, lit: &mut String) {
     *pos += 1;
     if *pos >= bytes.len() {
         return;
@@ -167,11 +166,11 @@ fn dq_backslash(bytes: &[u8], pos: &mut usize, lit: &mut String) {
     }
     if matches!(c, b'$' | b'`' | b'"' | b'\\') {
         lit.push(c as char);
+        *pos += 1;
     } else {
         lit.push('\\');
-        lit.push(c as char);
+        push_next_char(text, pos, lit);
     }
-    *pos += 1;
 }
 
 /// Parse the interior of a double-quoted string, stopping at closing `"`.
@@ -186,7 +185,7 @@ fn parse_double_quoted(text: &str, pos: &mut usize) -> Vec<WordPart> {
                 *pos += 1;
                 break;
             }
-            b'\\' => dq_backslash(bytes, pos, &mut lit),
+            b'\\' => dq_backslash(text, bytes, pos, &mut lit),
             b'$' => {
                 flush(&mut lit, &mut parts);
                 *pos += 1;
@@ -197,11 +196,8 @@ fn parse_double_quoted(text: &str, pos: &mut usize) -> Vec<WordPart> {
                 }
             }
             // A backtick substitution is active inside double quotes too.
-            b'`' => parse_backtick_part(bytes, pos, &mut lit, &mut parts),
-            _ => {
-                lit.push(bytes[*pos] as char);
-                *pos += 1;
-            }
+            b'`' => parse_backtick_part(text, bytes, pos, &mut lit, &mut parts),
+            _ => push_next_char(text, pos, &mut lit),
         }
     }
 
@@ -421,7 +417,7 @@ fn skip_double_quoted(bytes: &[u8], pos: &mut usize) {
 /// Handles `\n`, `\t`, `\\`, `\0`, `\a`, `\b`, `\e`, `\f`, `\r`, `\v`, `\xNN`, `\0NNN`.
 fn parse_ansi_c_quoted(text: &str, pos: &mut usize) -> String {
     let bytes = text.as_bytes();
-    let mut result = String::new();
+    let mut result = Vec::new();
 
     while *pos < bytes.len() {
         if bytes[*pos] == b'\'' {
@@ -431,77 +427,76 @@ fn parse_ansi_c_quoted(text: &str, pos: &mut usize) -> String {
         if bytes[*pos] == b'\\' {
             *pos += 1;
             if *pos < bytes.len() {
-                ansi_c_escape(bytes, pos, &mut result);
+                ansi_c_escape(text, bytes, pos, &mut result);
             }
             continue;
         }
-        result.push(bytes[*pos] as char);
-        *pos += 1;
+        push_next_char_bytes(text, pos, &mut result);
     }
 
-    result
+    String::from_utf8(result)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Process a single ANSI-C escape sequence (pos is at the character after `\`).
-fn ansi_c_escape(bytes: &[u8], pos: &mut usize, result: &mut String) {
+fn ansi_c_escape(text: &str, bytes: &[u8], pos: &mut usize, result: &mut Vec<u8>) {
     match bytes[*pos] {
         b'n' => {
-            result.push('\n');
+            result.push(b'\n');
             *pos += 1;
         }
         b't' => {
-            result.push('\t');
+            result.push(b'\t');
             *pos += 1;
         }
         b'r' => {
-            result.push('\r');
+            result.push(b'\r');
             *pos += 1;
         }
         b'a' => {
-            result.push('\x07');
+            result.push(0x07);
             *pos += 1;
         }
         b'b' => {
-            result.push('\x08');
+            result.push(0x08);
             *pos += 1;
         }
         b'e' | b'E' => {
-            result.push('\x1b');
+            result.push(0x1b);
             *pos += 1;
         }
         b'f' => {
-            result.push('\x0c');
+            result.push(0x0c);
             *pos += 1;
         }
         b'v' => {
-            result.push('\x0b');
+            result.push(0x0b);
             *pos += 1;
         }
         b'\\' => {
-            result.push('\\');
+            result.push(b'\\');
             *pos += 1;
         }
         b'\'' => {
-            result.push('\'');
+            result.push(b'\'');
             *pos += 1;
         }
         b'"' => {
-            result.push('"');
+            result.push(b'"');
             *pos += 1;
         }
         // `\NNN` — one to three octal digits. The leading digit need not be
         // `0` (bash: `$'\101'` is `A`), unlike C where a leading 0 is required.
         b'0'..=b'7' => {
-            result.push(parse_octal_digits(bytes, pos, 3) as char);
+            result.push(parse_octal_digits(bytes, pos, 3));
         }
         b'x' => {
             *pos += 1;
-            result.push(parse_hex_digits(bytes, pos, 2) as char);
+            result.push(parse_hex_digits(bytes, pos, 2));
         }
-        other => {
-            result.push('\\');
-            result.push(other as char);
-            *pos += 1;
+        _ => {
+            result.push(b'\\');
+            push_next_char_bytes(text, pos, result);
         }
     }
 }
@@ -511,7 +506,7 @@ fn parse_octal_digits(bytes: &[u8], pos: &mut usize, max_digits: usize) -> u8 {
     let mut val: u8 = 0;
     let mut count = 0;
     while *pos < bytes.len() && count < max_digits && bytes[*pos] >= b'0' && bytes[*pos] <= b'7' {
-        val = val * 8 + (bytes[*pos] - b'0');
+        val = val.wrapping_mul(8).wrapping_add(bytes[*pos] - b'0');
         *pos += 1;
         count += 1;
     }
@@ -529,11 +524,26 @@ fn parse_hex_digits(bytes: &[u8], pos: &mut usize, max_digits: usize) -> u8 {
             b'A'..=b'F' => bytes[*pos] - b'A' + 10,
             _ => break,
         };
-        val = val * 16 + digit;
+        val = val.wrapping_mul(16).wrapping_add(digit);
         *pos += 1;
         count += 1;
     }
     val
+}
+
+fn push_next_char(text: &str, pos: &mut usize, out: &mut String) {
+    if let Some(ch) = text[*pos..].chars().next() {
+        out.push(ch);
+        *pos += ch.len_utf8();
+    }
+}
+
+fn push_next_char_bytes(text: &str, pos: &mut usize, out: &mut Vec<u8>) {
+    if let Some(ch) = text[*pos..].chars().next() {
+        let end = *pos + ch.len_utf8();
+        out.extend_from_slice(&text.as_bytes()[*pos..end]);
+        *pos = end;
+    }
 }
 
 fn pos_peek(bytes: &[u8], pos: usize) -> Option<u8> {
@@ -753,5 +763,58 @@ mod tests {
     #[test]
     fn backslash_newline_mid_word() {
         assert_eq!(parse_word_parts("ab\\\ncd"), vec![lit("abcd")]);
+    }
+
+    // ---- UTF-8 / multi-byte preservation ----
+
+    #[test]
+    fn utf8_double_quoted_with_param() {
+        assert_eq!(
+            parse_word_parts("\"$XR_SESSION_ATTACHMENTS/Y3xP8BW1-模板审计工作方案.docx\""),
+            vec![dq(vec![
+                param("XR_SESSION_ATTACHMENTS"),
+                lit("/Y3xP8BW1-模板审计工作方案.docx"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn utf8_unquoted_and_escaped_literal() {
+        assert_eq!(parse_word_parts("模板审计.docx"), vec![lit("模板审计.docx")]);
+        assert_eq!(parse_word_parts("前\\中后"), vec![lit("前中后")]);
+    }
+
+    #[test]
+    fn utf8_double_quoted_backslash_fallback() {
+        assert_eq!(
+            parse_word_parts("\"\\模板\""),
+            vec![dq(vec![lit("\\模板")])]
+        );
+    }
+
+    #[test]
+    fn utf8_backtick_substitution() {
+        assert_eq!(
+            parse_word_parts("`echo 模板审计`"),
+            vec![cmd_subst("echo 模板审计")]
+        );
+        assert_eq!(
+            parse_word_parts("\"`echo 中文路径`\""),
+            vec![dq(vec![cmd_subst("echo 中文路径")])]
+        );
+    }
+
+    #[test]
+    fn utf8_ansi_c_quoting_and_escapes() {
+        assert_eq!(
+            parse_word_parts("$'中文\\n测试\\中'"),
+            vec![lit("中文\n测试\\中")]
+        );
+        assert_eq!(
+            parse_word_parts("$'\\xe4\\xb8\\xad\\346\\226\\207'"),
+            vec![lit("中文")]
+        );
+        // High octal value must not overflow in debug builds.
+        let _ = parse_word_parts("$'\\777'");
     }
 }

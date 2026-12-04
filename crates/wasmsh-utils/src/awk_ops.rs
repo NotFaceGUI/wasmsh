@@ -3022,10 +3022,17 @@ fn regex_replace(text: &str, pattern: &str, replacement: &str, global: bool) -> 
         result.push_str(&remaining[..match_start]);
         apply_replacement(&mut result, &remaining[match_start..match_end], replacement);
         count += 1;
-        search_start += match_end.max(1);
 
         if !global {
-            append_remainder(&mut result, text, search_start);
+            append_remainder(&mut result, text, search_start + match_end);
+            break;
+        }
+        if match_end > 0 {
+            search_start += match_end;
+        } else if let Some(ch) = remaining.chars().next() {
+            result.push(ch);
+            search_start += ch.len_utf8();
+        } else {
             break;
         }
     }
@@ -5159,5 +5166,16 @@ END { print count }
             err.contains("recursion limit") || err.contains("too deep") || !err.is_empty(),
             "expected a depth diagnostic, got {err:?}"
         );
+    }
+
+    #[test]
+    fn awk_sub_and_gsub_on_utf8_do_not_panic() {
+        let (status, out, err) = run_awk("{ sub(/^/, \"前缀:\"); print }", "中文\n");
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "前缀:中文\n");
+
+        let (status, out, err) = run_awk("{ gsub(/./, \"X\"); print }", "中文\n");
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "XX\n");
     }
 }

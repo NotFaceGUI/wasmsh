@@ -613,7 +613,7 @@ fn try_expand_string_length(name: &str, state: &ShellState, out: &mut String) ->
                 out.push_str(&state.positional.len().to_string());
                 return true;
             }
-            let len = state.get_var(var_name).map_or(0, |v| v.len());
+            let len = state.get_var(var_name).map_or(0, |v| v.chars().count());
             out.push_str(&len.to_string());
             return true;
         }
@@ -931,8 +931,12 @@ fn expand_operand_inner(operand: &str, state: &mut ShellState, depth: usize) -> 
     let mut pos = 0;
     while pos < bytes.len() {
         if bytes[pos] != b'$' {
-            out.push(bytes[pos] as char);
-            pos += 1;
+            if let Some(ch) = operand[pos..].chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
             continue;
         }
         pos += 1; // skip $
@@ -1142,21 +1146,30 @@ fn expand_param_op_depth(
 // Glob matching utility (for substitution patterns)
 // ---------------------------------------------------------------------------
 
+/// Collect all valid UTF-8 character boundary byte offsets in `s` (from `0`
+/// through `s.len()` inclusive).
+fn char_boundaries(s: &str) -> Vec<usize> {
+    s.char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(s.len()))
+        .collect()
+}
+
 /// Match a glob pattern against a string. Supports `*` (any string), `?` (any
 /// single character) and bracket classes (`[abc]`, `[a-z]`, `[!abc]`).
 fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let n = text.as_bytes();
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = text.chars().collect();
     let mut pi = 0;
     let mut ni = 0;
     let mut star_p: Option<usize> = None;
     let mut star_n = 0;
     while ni < n.len() {
-        if pi < p.len() && p[pi] == b'*' {
+        if pi < p.len() && p[pi] == '*' {
             star_p = Some(pi);
             star_n = ni;
             pi += 1;
-        } else if let Some(next) = match_single(p, pi, n[ni]) {
+        } else if let Some(next) = match_single(&p, pi, n[ni]) {
             pi = next;
             ni += 1;
         } else if let Some(sp) = star_p {
@@ -1168,21 +1181,21 @@ fn simple_glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
 }
 
-/// Match a single pattern element at `pi` against byte `c`, returning the index
+/// Match a single pattern element at `pi` against char `c`, returning the index
 /// just past that element on success. Handles `?`, bracket classes, and literal
-/// bytes. `*` is handled by the caller. A `[` with no valid closing `]` is
+/// characters. `*` is handled by the caller. A `[` with no valid closing `]` is
 /// treated as an ordinary character.
-fn match_single(p: &[u8], pi: usize, c: u8) -> Option<usize> {
+fn match_single(p: &[char], pi: usize, c: char) -> Option<usize> {
     let cur = *p.get(pi)?;
     match cur {
-        b'?' => Some(pi + 1),
-        b'[' => match bracket_class_matches(p, pi, c) {
+        '?' => Some(pi + 1),
+        '[' => match bracket_class_matches(p, pi, c) {
             ClassOutcome::Matched(next) => Some(next),
             ClassOutcome::NoMatch => None,
             ClassOutcome::Invalid => (cur == c).then_some(pi + 1),
@@ -1201,23 +1214,23 @@ enum ClassOutcome {
     Invalid,
 }
 
-/// Interpret the bracket class starting at `p[pi] == b'['` for byte `c`.
-fn bracket_class_matches(p: &[u8], pi: usize, c: u8) -> ClassOutcome {
+/// Interpret the bracket class starting at `p[pi] == '['` for char `c`.
+fn bracket_class_matches(p: &[char], pi: usize, c: char) -> ClassOutcome {
     let mut i = pi + 1;
-    let negated = matches!(p.get(i), Some(b'!' | b'^'));
+    let negated = matches!(p.get(i), Some('!' | '^'));
     if negated {
         i += 1;
     }
     let mut matched = false;
     let mut members = 0usize;
     // A `]` immediately after `[` or `[!` is a literal member, not the end.
-    if p.get(i) == Some(&b']') {
+    if p.get(i) == Some(&']') {
         members += 1;
-        matched |= c == b']';
+        matched |= c == ']';
         i += 1;
     }
     while let Some(&ch) = p.get(i) {
-        if ch == b']' {
+        if ch == ']' {
             if members == 0 {
                 return ClassOutcome::Invalid;
             }
@@ -1229,9 +1242,9 @@ fn bracket_class_matches(p: &[u8], pi: usize, c: u8) -> ClassOutcome {
             };
         }
         // `a-z` range when followed by `-` and a non-`]` upper bound.
-        if p.get(i + 1) == Some(&b'-') {
+        if p.get(i + 1) == Some(&'-') {
             if let Some(&hi) = p.get(i + 2) {
-                if hi != b']' {
+                if hi != ']' {
                     members += 1;
                     if ch <= c && c <= hi {
                         matched = true;
@@ -1262,10 +1275,10 @@ fn glob_find_first(text: &str, pattern: &str) -> Option<(usize, usize)> {
     if pattern.is_empty() {
         return Some((0, 0));
     }
-    let text_len = text.len();
+    let boundaries = char_boundaries(text);
     // Try each start position; for each, try each end position (shortest match first).
-    for start in 0..=text_len {
-        for end in start..=text_len {
+    for (si, &start) in boundaries.iter().enumerate() {
+        for &end in &boundaries[si..] {
             if simple_glob_match(pattern, &text[start..end]) {
                 return Some((start, end));
             }
@@ -1293,20 +1306,31 @@ fn glob_replace_all(text: &str, pattern: &str, rep: &str) -> String {
         // Literal replacement
         return text.replace(pattern, rep);
     }
+    let boundaries = char_boundaries(text);
     let mut result = String::new();
-    let mut pos = 0;
-    let text_len = text.len();
-    while pos <= text_len {
-        // Try to match starting at pos — find the shortest match
-        let matched = (pos..=text_len).find(|&end| simple_glob_match(pattern, &text[pos..end]));
-        if let Some(end) = matched {
+    let mut bi = 0;
+    while bi < boundaries.len() {
+        let pos = boundaries[bi];
+        // Try to match starting at pos — find the shortest match.
+        let matched = boundaries[bi..]
+            .iter()
+            .enumerate()
+            .find(|&(_, &end)| simple_glob_match(pattern, &text[pos..end]));
+        if let Some((delta, _)) = matched {
             result.push_str(rep);
-            pos = if end == pos { end + 1 } else { end };
-        } else {
-            if pos < text_len {
-                result.push(text.as_bytes()[pos] as char);
+            if delta == 0 {
+                if let Some(ch) = text[pos..].chars().next() {
+                    result.push(ch);
+                }
+                bi += 1;
+            } else {
+                bi += delta;
             }
-            pos += 1;
+        } else {
+            if let Some(ch) = text[pos..].chars().next() {
+                result.push(ch);
+            }
+            bi += 1;
         }
     }
     result
@@ -1316,9 +1340,8 @@ fn glob_replace_all(text: &str, pattern: &str, rep: &str) -> String {
 /// the longest match, or `None` if no match at start. Bash uses longest match
 /// for anchored substitution (${var/#pat/rep}).
 fn glob_match_at_start(text: &str, pattern: &str) -> Option<usize> {
-    let text_len = text.len();
     let mut best = None;
-    for end in 0..=text_len {
+    for end in char_boundaries(text) {
         if simple_glob_match(pattern, &text[..end]) {
             best = Some(end);
         }
@@ -1330,9 +1353,8 @@ fn glob_match_at_start(text: &str, pattern: &str) -> Option<usize> {
 /// of the longest match, or `None` if no match at end. Bash uses longest match
 /// for anchored substitution (${var/%pat/rep}).
 fn glob_match_at_end(text: &str, pattern: &str) -> Option<usize> {
-    let text_len = text.len();
     let mut best = None;
-    for start in (0..=text_len).rev() {
+    for start in char_boundaries(text).into_iter().rev() {
         if simple_glob_match(pattern, &text[start..]) {
             best = Some(start);
         }
@@ -1464,27 +1486,27 @@ fn try_transform_operator(name: &str, state: &ShellState) -> Option<String> {
     Some(result)
 }
 
-/// Map a single-character escape code to its replacement character.
-fn simple_escape_char(b: u8) -> Option<char> {
+/// Map a single-character escape code to its replacement byte.
+fn simple_escape_byte(b: u8) -> Option<u8> {
     match b {
-        b'n' => Some('\n'),
-        b't' => Some('\t'),
-        b'r' => Some('\r'),
-        b'a' => Some('\x07'),
-        b'b' => Some('\x08'),
-        b'e' | b'E' => Some('\x1b'),
-        b'f' => Some('\x0c'),
-        b'v' => Some('\x0b'),
-        b'\\' => Some('\\'),
-        b'\'' => Some('\''),
-        b'"' => Some('"'),
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'r' => Some(b'\r'),
+        b'a' => Some(0x07),
+        b'b' => Some(0x08),
+        b'e' | b'E' => Some(0x1b),
+        b'f' => Some(0x0c),
+        b'v' => Some(0x0b),
+        b'\\' => Some(b'\\'),
+        b'\'' => Some(b'\''),
+        b'"' => Some(b'"'),
         _ => None,
     }
 }
 
 /// Parse an octal escape `\0NNN` starting at `i` (pointing at the `0`). Returns
-/// `(char, new_position)`.
-fn parse_octal_escape(s: &str, bytes: &[u8], i: usize) -> (char, usize) {
+/// `(byte, new_position)`.
+fn parse_octal_escape(s: &str, bytes: &[u8], i: usize) -> (u8, usize) {
     let start = i + 1;
     let mut end = start;
     while end < bytes.len() && end - start < 3 && bytes[end] >= b'0' && bytes[end] <= b'7' {
@@ -1492,15 +1514,15 @@ fn parse_octal_escape(s: &str, bytes: &[u8], i: usize) -> (char, usize) {
     }
     if end > start {
         let val = u8::from_str_radix(&s[start..end], 8).unwrap_or(0);
-        (val as char, end)
+        (val, end)
     } else {
-        ('\0', i + 1)
+        (0, i + 1)
     }
 }
 
 /// Parse a hex escape `\xNN` starting at `i` (pointing at the `x`). Returns
-/// `(replacement_string, new_position)`. Returns `"\\x"` when no hex digits follow.
-fn parse_hex_escape(s: &str, bytes: &[u8], i: usize) -> (char, usize, bool) {
+/// `(byte, new_position, ok)`. Returns `ok = false` when no hex digits follow.
+fn parse_hex_escape(s: &str, bytes: &[u8], i: usize) -> (u8, usize, bool) {
     let start = i + 1;
     let mut end = start;
     while end < bytes.len() && end - start < 2 && bytes[end].is_ascii_hexdigit() {
@@ -1508,46 +1530,48 @@ fn parse_hex_escape(s: &str, bytes: &[u8], i: usize) -> (char, usize, bool) {
     }
     if end > start {
         let val = u8::from_str_radix(&s[start..end], 16).unwrap_or(0);
-        (val as char, end, true)
+        (val, end, true)
     } else {
-        ('\0', i + 1, false)
+        (0, i + 1, false)
     }
 }
 
 /// Expand backslash escape sequences in a string (for ${var@E}).
 fn expand_backslash_escapes(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'\\' || i + 1 >= bytes.len() {
-            out.push(bytes[i] as char);
-            i += 1;
+            let len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.extend_from_slice(&bytes[i..i + len]);
+            i += len;
             continue;
         }
         i += 1;
-        if let Some(ch) = simple_escape_char(bytes[i]) {
-            out.push(ch);
+        if let Some(b) = simple_escape_byte(bytes[i]) {
+            out.push(b);
             i += 1;
         } else if bytes[i] == b'0' {
-            let (ch, new_pos) = parse_octal_escape(s, bytes, i);
-            out.push(ch);
+            let (b, new_pos) = parse_octal_escape(s, bytes, i);
+            out.push(b);
             i = new_pos;
         } else if bytes[i] == b'x' {
-            let (ch, new_pos, ok) = parse_hex_escape(s, bytes, i);
+            let (b, new_pos, ok) = parse_hex_escape(s, bytes, i);
             if ok {
-                out.push(ch);
+                out.push(b);
             } else {
-                out.push_str("\\x");
+                out.extend_from_slice(b"\\x");
             }
             i = new_pos;
         } else {
-            out.push('\\');
-            out.push(bytes[i] as char);
-            i += 1;
+            out.push(b'\\');
+            let len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.extend_from_slice(&bytes[i..i + len]);
+            i += len;
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Strip a glob pattern from the prefix of a string.
@@ -1557,7 +1581,7 @@ fn strip_prefix_glob<'a>(val: &'a str, pattern: &str, greedy: bool) -> Option<&'
     // longest. Iterate the candidate end offsets so bracket classes and other
     // non-`*`/`?` patterns are handled by the same matcher.
     let mut chosen: Option<usize> = None;
-    for end in 0..=val.len() {
+    for end in char_boundaries(val) {
         if simple_glob_match(pattern, &val[..end]) {
             let better = chosen.is_none_or(|best| if greedy { end > best } else { end < best });
             if better {
@@ -1574,7 +1598,7 @@ fn strip_suffix_glob<'a>(val: &'a str, pattern: &str, greedy: bool) -> Option<&'
     // `${v%pat}` removes the shortest suffix matching `pat`; `${v%%pat}` the
     // longest, mirroring `strip_prefix_glob`.
     let mut chosen: Option<usize> = None;
-    for start in 0..=val.len() {
+    for start in char_boundaries(val) {
         if simple_glob_match(pattern, &val[start..]) {
             let better = chosen.is_none_or(|best| if greedy { start < best } else { start > best });
             if better {
@@ -3445,5 +3469,93 @@ mod tests {
         assert_eq!(eval_arithmetic("$#", &mut state), 2);
         state.set_var("a".into(), "5".into());
         assert_eq!(eval_arithmetic("$a * 2", &mut state), 10);
+    }
+
+    // ---- UTF-8 / multi-byte expansion safety ----
+
+    #[test]
+    fn utf8_expand_string_and_default_operand() {
+        let mut state = ShellState::new();
+        state.set_var("DIR".into(), "/附件目录".into());
+        assert_eq!(
+            expand_string("路径:$DIR/模板审计工作方案.docx", &mut state),
+            "路径:/附件目录/模板审计工作方案.docx"
+        );
+        let word = make_word(vec![WordPart::Parameter(
+            "UNSET:-$DIR/默认模板.docx".into(),
+        )]);
+        assert_eq!(expand_word(&word, &mut state), "/附件目录/默认模板.docx");
+    }
+
+    #[test]
+    fn utf8_prefix_suffix_strip_and_glob_substitution_do_not_panic() {
+        let mut state = ShellState::new();
+        state.set_var(
+            "P".into(),
+            "/附件/Y3xP8BW1-模板审计工作方案.docx".into(),
+        );
+        assert_eq!(
+            expand_word(&make_word(vec![WordPart::Parameter("P##*/".into())]), &mut state),
+            "Y3xP8BW1-模板审计工作方案.docx"
+        );
+        assert_eq!(
+            expand_word(&make_word(vec![WordPart::Parameter("P%.*".into())]), &mut state),
+            "/附件/Y3xP8BW1-模板审计工作方案"
+        );
+        assert_eq!(
+            expand_word(
+                &make_word(vec![WordPart::Parameter("P/#*模板/新模板".into())]),
+                &mut state
+            ),
+            "新模板审计工作方案.docx"
+        );
+        assert_eq!(
+            expand_word(
+                &make_word(vec![WordPart::Parameter("P/%方案.*/计划.pdf".into())]),
+                &mut state
+            ),
+            "/附件/Y3xP8BW1-模板审计工作计划.pdf"
+        );
+        state.set_var("S".into(), "甲1乙2丙".into());
+        assert_eq!(
+            expand_word(
+                &make_word(vec![WordPart::Parameter("S//[0-9]/#".into())]),
+                &mut state
+            ),
+            "甲#乙#丙"
+        );
+        assert_eq!(
+            expand_word(
+                &make_word(vec![WordPart::Parameter("S/甲?乙/替换".into())]),
+                &mut state
+            ),
+            "替换2丙"
+        );
+        assert!(simple_glob_match("?", "中"));
+        assert!(simple_glob_match("[中文]", "文"));
+        assert!(!simple_glob_match("[!中文]", "中"));
+    }
+
+    #[test]
+    fn utf8_transform_at_e_and_string_length() {
+        let mut state = ShellState::new();
+        state.set_var("X".into(), "中文\\n测试\\中".into());
+        assert_eq!(
+            expand_word(&make_word(vec![WordPart::Parameter("X@E".into())]), &mut state),
+            "中文\n测试\\中"
+        );
+        state.set_var("HEX".into(), "\\xe4\\xb8\\xad".into());
+        assert_eq!(
+            expand_word(
+                &make_word(vec![WordPart::Parameter("HEX@E".into())]),
+                &mut state
+            ),
+            "中"
+        );
+        state.set_var("CN".into(), "模板审计".into());
+        assert_eq!(
+            expand_word(&make_word(vec![WordPart::Parameter("#CN".into())]), &mut state),
+            "4"
+        );
     }
 }

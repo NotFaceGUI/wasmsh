@@ -97,10 +97,12 @@ impl Regex {
         Some((rel_start, rel_end))
     }
 
-    /// Leftmost-longest match at or after byte offset `cursor`.
+    /// Leftmost-longest match at or after byte offset `cursor` (which must lie
+    /// on a UTF-8 character boundary).
     ///
-    /// Captures and the returned range are relative to `cursor`; `^` is only
-    /// allowed to match at absolute offset 0.
+    /// Captures and the returned range are relative to `cursor` and aligned to
+    /// UTF-8 character boundaries; `^` is only allowed to match at absolute
+    /// offset 0.
     fn leftmost_match(
         &self,
         subject: &str,
@@ -109,37 +111,85 @@ impl Regex {
         if self.empty {
             return Some((vec![Some((0, 0))].into_boxed_slice(), 0, 0));
         }
-        let input = &subject.as_bytes()[cursor..];
-        if let Some(caps) = self.inner.matches(input, Some(1)).into_iter().next() {
-            if let Some((rel_start, rel_end)) = caps[0] {
-                if rel_start == 0 {
-                    return Some((caps, rel_start, rel_end));
+        let slice = &subject[cursor..];
+        let no_start = self.inner.clone().no_start(true);
+        let mut offset = 0usize;
+        while offset <= slice.len() {
+            let sub = &slice[offset..];
+            let allow_start = cursor + offset == 0;
+            let matcher = if allow_start { &self.inner } else { &no_start };
+            let input = sub.as_bytes();
+            let found = if let Some(caps) = matcher.matches(input, Some(1)).into_iter().next() {
+                if let Some((rel_start, rel_end)) = caps[0] {
+                    if rel_start == 0 {
+                        Some((caps, rel_start, rel_end))
+                    } else if let Some(anchored) =
+                        self.anchored_search(sub, rel_start, allow_start)
+                    {
+                        Some(anchored)
+                    } else {
+                        Some((caps, rel_start, rel_end))
+                    }
+                } else {
+                    self.anchored_search(sub, input.len(), allow_start)
                 }
-                if let Some(found) = self.anchored_search(input, rel_start) {
-                    return Some(found);
+            } else {
+                self.anchored_search(sub, input.len(), allow_start)
+            };
+
+            let (mut caps, raw_start, raw_end) = found?;
+            if !sub.is_char_boundary(raw_start) {
+                let next = ceil_char_boundary(sub, raw_start);
+                if next == 0 || offset + next > slice.len() {
+                    return None;
                 }
-                return Some((caps, rel_start, rel_end));
+                offset += next;
+                continue;
             }
+            let adj_end = if raw_end > raw_start {
+                ceil_char_boundary(sub, raw_end)
+            } else {
+                raw_start
+            };
+            for slot in &mut caps {
+                if let Some((gs, ge)) = *slot {
+                    let s = floor_char_boundary(sub, gs);
+                    let e = if ge > gs {
+                        ceil_char_boundary(sub, ge)
+                    } else {
+                        s
+                    };
+                    *slot = Some((offset + s, offset + e.max(s)));
+                }
+            }
+            caps[0] = Some((offset + raw_start, offset + adj_end));
+            return Some((caps, offset + raw_start, offset + adj_end));
         }
-        self.anchored_search(input, input.len())
+        None
     }
 
-    /// Search starts `0..=limit` for an anchored match, returning the first.
-    /// Runs with `no_start` for non-zero offsets so a pattern `^` cannot match
-    /// at the start of the slice. Returned offsets are absolute within
-    /// `input`.
+    /// Search starts `0..=limit` (on UTF-8 char boundaries) for an anchored
+    /// match, returning the first. Runs with `no_start` for non-zero offsets so
+    /// a pattern `^` cannot match past offset 0. Returned offsets are relative
+    /// to `sub`.
     fn anchored_search(
         &self,
-        input: &[u8],
+        sub: &str,
         limit: usize,
+        allow_start_anchor: bool,
     ) -> Option<(Box<[Option<(usize, usize)>]>, usize, usize)> {
-        // `matches_exact` matches at position 0 of its argument, so we try
-        // each start offset explicitly and shift the result back to absolute
-        // coordinates. Capturing groups other than 0 are not needed for the
-        // leftmost-search correction, so rewrite group 0 only.
+        let input = sub.as_bytes();
         let no_start = self.inner.clone().no_start(true);
-        for start in 0..=limit.min(input.len()) {
-            let matcher = if start == 0 { &self.inner } else { &no_start };
+        let max_start = limit.min(input.len());
+        for start in 0..=max_start {
+            if !sub.is_char_boundary(start) {
+                continue;
+            }
+            let matcher = if start == 0 && allow_start_anchor {
+                &self.inner
+            } else {
+                &no_start
+            };
             if let Some(mut caps) = matcher.matches_exact(&input[start..]) {
                 if let Some((rel_start, rel_end)) = caps[0] {
                     caps[0] = Some((start + rel_start, start + rel_end));
@@ -153,8 +203,7 @@ impl Regex {
     /// Return all non-overlapping match ranges (byte offsets) in `subject`.
     ///
     /// Each element is the `(start, end)` pair for group 0 of one match.
-    /// Zero-width matches are skipped forward by one byte to avoid
-    /// infinite loops.
+    /// Zero-width matches advance by one UTF-8 character to avoid infinite loops.
     pub(crate) fn find_iter_offsets(&self, subject: &str) -> Vec<(usize, usize)> {
         if self.empty {
             return vec![(0, 0)];
@@ -165,12 +214,20 @@ impl Regex {
             let Some((_, rel_start, rel_end)) = self.leftmost_match(subject, cursor) else {
                 break;
             };
-            out.push((cursor + rel_start, cursor + rel_end));
-            let advance = advance_past_match(rel_start, rel_end);
-            if advance == 0 {
+            let abs_start = cursor + rel_start;
+            let abs_end = cursor + rel_end;
+            out.push((abs_start, abs_end));
+            if abs_end > abs_start {
+                cursor = abs_end;
+            } else if abs_end < subject.len() {
+                cursor = abs_end
+                    + subject[abs_end..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+            } else {
                 break;
             }
-            cursor += advance;
         }
         out
     }
@@ -233,20 +290,47 @@ impl Regex {
                 ReplaceMode::All => true,
                 ReplaceMode::Nth(n) => match_count == n,
             };
-            let advance = advance_past_match(rel_start, rel_end);
 
             if !should_apply {
-                out.push_str(&subject[cursor..cursor + advance]);
-                cursor += advance;
+                let abs_end = cursor + rel_end;
+                if rel_end > rel_start {
+                    out.push_str(&subject[cursor..abs_end]);
+                    cursor = abs_end;
+                } else if abs_end < subject.len() {
+                    let step = subject[abs_end..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                    out.push_str(&subject[cursor..abs_end + step]);
+                    cursor = abs_end + step;
+                } else {
+                    out.push_str(&subject[cursor..]);
+                    cursor = subject.len();
+                    break;
+                }
                 continue;
             }
 
             out.push_str(&subject[cursor..cursor + rel_start]);
             let remaining_str = &subject[cursor..];
             append_replacement(&mut out, replacement, remaining_str, &caps);
-            cursor += advance;
             applied += 1;
             if matches!(mode, ReplaceMode::First | ReplaceMode::Nth(_)) {
+                cursor += rel_end;
+                break;
+            }
+            let abs_end = cursor + rel_end;
+            if rel_end > rel_start {
+                cursor = abs_end;
+            } else if abs_end < subject.len() {
+                if let Some(ch) = subject[abs_end..].chars().next() {
+                    out.push(ch);
+                    cursor = abs_end + ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                cursor = subject.len();
                 break;
             }
         }
@@ -277,20 +361,28 @@ enum ReplaceMode {
     Nth(usize),
 }
 
-/// Compute how far to advance the cursor past a match.  For zero-length
-/// matches, advance by one extra byte to avoid infinite loops.
-fn advance_past_match(rel_start: usize, rel_end: usize) -> usize {
-    if rel_end == rel_start {
-        rel_end + 1
-    } else {
-        rel_end
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
     }
+    idx
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// Push the captured group slice (if present) from `caps[idx]` onto `out`.
 fn push_capture(out: &mut String, subject: &str, caps: &[Option<(usize, usize)>], idx: usize) {
     if let Some(Some((s, e))) = caps.get(idx).copied() {
-        out.push_str(&subject[s..e]);
+        if let Some(slice) = subject.get(s..e) {
+            out.push_str(slice);
+        }
     }
 }
 
@@ -478,5 +570,22 @@ mod tests {
         assert!(Regex::compile_bre("[abc").is_err());
         assert!(Regex::compile_bre(r"\").is_err());
         assert!(Regex::compile_bre("[[:nosuch:]]").is_err());
+    }
+
+    #[test]
+    fn utf8_replace_and_find_do_not_panic_mid_codepoint() {
+        let dot = Regex::compile_bre(".").unwrap();
+        assert_eq!(dot.replace("中文", "X"), "X文");
+        assert_eq!(dot.replace_all("中文", "X"), "XX");
+        let offsets = dot.find_iter_offsets("中文");
+        let parts: Vec<&str> = offsets.iter().map(|&(s, e)| &"中文"[s..e]).collect();
+        assert_eq!(parts, vec!["中", "文"]);
+
+        let start_anchor = Regex::compile_bre("^").unwrap();
+        assert_eq!(start_anchor.replace("中文", "前缀:"), "前缀:中文");
+        assert_eq!(start_anchor.replace_all("中文", "前缀:"), "前缀:中文");
+
+        let lit = Regex::compile_bre("模板.*").unwrap();
+        assert_eq!(lit.replace("文件-模板审计.docx", "已替换"), "文件-已替换");
     }
 }

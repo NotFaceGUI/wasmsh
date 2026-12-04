@@ -251,9 +251,9 @@ fn eval_binary_op(lhs: &str, op: &str, rhs: &str, fs: &BackendFs, state: &mut Sh
 fn glob_cmp(lhs: &str, rhs: &str, state: &ShellState, _negate: bool) -> bool {
     let nocasematch = state.get_var("SHOPT_nocasematch").as_deref() == Some("1");
     if nocasematch {
-        glob_match_inner(rhs.to_lowercase().as_bytes(), lhs.to_lowercase().as_bytes())
+        glob_match_inner(&rhs.to_lowercase(), &lhs.to_lowercase())
     } else {
-        glob_match_inner(rhs.as_bytes(), lhs.as_bytes())
+        glob_match_inner(rhs, lhs)
     }
 }
 

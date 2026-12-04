@@ -72,11 +72,10 @@ enum StreamingSedLineResult {
 }
 
 fn parse_streaming_sed_substitute(expr: &str) -> Option<StreamingSedSubstitute> {
-    if !expr.starts_with('s') || expr.len() < 4 {
-        return None;
-    }
-    let delim = expr.as_bytes()[1] as char;
-    let rest = &expr[2..];
+    let after_s = expr.strip_prefix('s')?;
+    let mut chars = after_s.chars();
+    let delim = chars.next()?;
+    let rest = chars.as_str();
     let parts: Vec<&str> = rest.split(delim).collect();
     if parts.len() < 2 {
         return None;
@@ -255,10 +254,26 @@ struct SedMatch {
     groups: Vec<Option<(usize, usize)>>,
 }
 
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Find the next acceptable match at or after `from`. `posix-regex` returns
 /// the leftmost match in the slice it is given, so a match rejected by an
 /// anchor constraint is retried one character later. Group offsets are
-/// returned relative to `text`.
+/// returned relative to `text` and aligned to UTF-8 character boundaries.
 fn streaming_sed_find_match(
     text: &str,
     from: usize,
@@ -267,7 +282,11 @@ fn streaming_sed_find_match(
     anchored_end: bool,
 ) -> Option<SedMatch> {
     let len = text.len();
-    let mut pos = if anchored_start { 0 } else { from };
+    let mut pos = if anchored_start {
+        0
+    } else {
+        ceil_char_boundary(text, from)
+    };
     loop {
         if pos > len {
             return None;
@@ -275,16 +294,33 @@ fn streaming_sed_find_match(
         let remaining = &text[pos..];
         if let Some(caps) = re.matches(remaining.as_bytes(), Some(1)).into_iter().next() {
             if let Some((rs, re_end)) = caps.first().copied().flatten() {
-                let start = pos + rs;
-                let end = pos + re_end;
-                let start_ok = !anchored_start || start == 0;
-                let end_ok = !anchored_end || end == len;
-                if start_ok && end_ok {
-                    let groups = caps
-                        .iter()
-                        .map(|g| g.map(|(s, e)| (pos + s, pos + e)))
-                        .collect();
-                    return Some(SedMatch { start, end, groups });
+                let raw_start = pos + rs;
+                if text.is_char_boundary(raw_start) {
+                    let start = raw_start;
+                    let end = if re_end > rs {
+                        ceil_char_boundary(text, pos + re_end)
+                    } else {
+                        start
+                    };
+                    let start_ok = !anchored_start || start == 0;
+                    let end_ok = !anchored_end || end == len;
+                    if start_ok && end_ok {
+                        let groups = caps
+                            .iter()
+                            .map(|g| {
+                                g.map(|(s, e)| {
+                                    let gs = floor_char_boundary(text, pos + s);
+                                    let ge = if e > s {
+                                        ceil_char_boundary(text, pos + e)
+                                    } else {
+                                        gs
+                                    };
+                                    (gs, ge.max(gs))
+                                })
+                            })
+                            .collect();
+                        return Some(SedMatch { start, end, groups });
+                    }
                 }
             }
         }

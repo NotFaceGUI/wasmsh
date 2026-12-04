@@ -615,9 +615,12 @@ fn tar_add_dir(
 fn make_tar_header(name: &str, size: u64, typeflag: u8) -> [u8; TAR_BLOCK_SIZE] {
     let mut header = [0u8; TAR_BLOCK_SIZE];
 
-    // Name (0..100)
+    // Name (0..100), truncated on a UTF-8 character boundary.
     let name_bytes = name.as_bytes();
-    let name_len = name_bytes.len().min(100);
+    let mut name_len = name_bytes.len().min(100);
+    while name_len > 0 && !name.is_char_boundary(name_len) {
+        name_len -= 1;
+    }
     header[..name_len].copy_from_slice(&name_bytes[..name_len]);
 
     // Mode (100..108) — 0644 for files, 0755 for dirs
