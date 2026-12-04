@@ -306,8 +306,12 @@ fn mode_string(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     out
 }
 
-fn ls_collect_entries(fs: &mut BackendFs, dir: &str, flags: &LsFlags) -> Result<Vec<LsEntry>, ()> {
-    let entries = fs.read_dir(dir).map_err(|_| ())?;
+fn ls_collect_entries(
+    fs: &mut BackendFs,
+    dir: &str,
+    flags: &LsFlags,
+) -> Result<Vec<LsEntry>, wasmsh_fs::FsError> {
+    let entries = fs.read_dir(dir)?;
     let mut result: Vec<LsEntry> = entries
         .into_iter()
         .filter(|e| flags.all || !e.name.starts_with('.'))
@@ -393,9 +397,17 @@ fn ls_dir(
         let hdr = format!("{display}:\n");
         ctx.output.stdout(hdr.as_bytes());
     }
-    let Ok(entries) = ls_collect_entries(ctx.fs, full, flags) else {
-        emit_error(ctx.output, "ls", display, &"cannot open directory");
-        return 1;
+    let entries = match ls_collect_entries(ctx.fs, full, flags) {
+        Ok(entries) => entries,
+        Err(err) => {
+            emit_error(
+                ctx.output,
+                "ls",
+                display,
+                &format!("cannot open directory: {err}"),
+            );
+            return 1;
+        }
     };
     if flags.long {
         let total = format!("total {}\n", entries.iter().map(|e| e.size).sum::<u64>());
@@ -404,6 +416,7 @@ fn ls_dir(
     for e in &entries {
         ls_emit_entry(ctx.output, e, flags);
     }
+    let mut status = 0;
     if flags.recursive {
         for e in &entries {
             if e.is_dir && e.name != "." && e.name != ".." {
@@ -414,11 +427,13 @@ fn ls_dir(
                     format!("{}/{}", display, e.name)
                 };
                 ctx.output.stdout(b"\n");
-                ls_dir(ctx, &child_display, &child_full, flags, true);
+                if ls_dir(ctx, &child_display, &child_full, flags, true) != 0 {
+                    status = 1;
+                }
             }
         }
     }
-    0
+    status
 }
 
 pub(crate) fn util_ls(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
@@ -1762,5 +1777,73 @@ mod tests {
         let (status, out) = run_cat_bytes(&["cat", "/bom.txt"], &mut fs);
         assert_eq!(status, 0);
         assert_eq!(out, b"\xEF\xBB\xBFhi\n");
+    }
+
+    #[test]
+    fn ls_surfaces_underlying_read_dir_fs_error() {
+        struct FailingDirHost(wasmsh_fs::FsError);
+
+        impl wasmsh_fs::HostFsBridge for FailingDirHost {
+            fn stat(&self, _path: &str) -> Result<wasmsh_fs::Metadata, wasmsh_fs::FsError> {
+                Ok(wasmsh_fs::Metadata {
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                    mode: 0o755,
+                })
+            }
+            fn lstat(&self, path: &str) -> Result<wasmsh_fs::Metadata, wasmsh_fs::FsError> {
+                self.stat(path)
+            }
+            fn read_dir(&self, _path: &str) -> Result<Vec<wasmsh_fs::DirEntry>, wasmsh_fs::FsError> {
+                Err(self.0.clone())
+            }
+            fn read_file(&self, path: &str) -> Result<Vec<u8>, wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::NotFound(path.into()))
+            }
+            fn write_file(&self, path: &str, _data: &[u8], _create_new: bool) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+            fn append_file(&self, path: &str, _data: &[u8]) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+            fn create_dir(&self, path: &str) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+            fn remove_file(&self, path: &str) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+            fn remove_dir(&self, path: &str) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+            fn set_mode(&self, path: &str, _mode: u32) -> Result<(), wasmsh_fs::FsError> {
+                Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
+            }
+        }
+
+        let mut fs = BackendFs::new();
+        fs.set_host_bridge(std::sync::Arc::new(FailingDirHost(
+            wasmsh_fs::FsError::PermissionDenied("host denied /workspace/secret".into()),
+        )));
+        let mut output = VecOutput::default();
+        let status = {
+            let mut ctx = UtilContext {
+                fs: &mut fs,
+                output: &mut output,
+                cwd: "/",
+                stdin: None,
+                state: None,
+                network: None,
+                clock: None,
+            };
+            util_ls(&mut ctx, &["ls", "/workspace/secret"])
+        };
+        assert_eq!(status, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot open directory"), "stderr: {stderr}");
+        assert!(
+            stderr.contains("permission denied: host denied /workspace/secret"),
+            "stderr: {stderr}"
+        );
     }
 }

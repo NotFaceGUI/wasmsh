@@ -356,3 +356,38 @@ fn host_errors_are_preserved() {
         assert_eq!(fs.set_mode("/host", 0o600), Err(error));
     }
 }
+
+#[test]
+fn unicode_paths_and_entries_roundtrip_without_phantom_memory_roots() {
+    let host = Arc::new(Host::new());
+    let mut fs = MountVfs::new();
+    // Simulate pre-bridge directories created during shell initialization (e.g. /home).
+    fs.create_dir("/home").unwrap();
+    fs.create_dir("/home/user").unwrap();
+
+    fs.set_host_bridge(host.clone());
+
+    let root_names: Vec<_> = fs
+        .read_dir("/")
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(root_names, ["dev", "proc", "tmp", "workspace"]);
+
+    let dir = "/workspace/中文 目录";
+    let file = "/workspace/中文 目录/Y3xP8BW1-模板审计工作方案 (终稿).docx";
+    fs.create_dir(dir).unwrap();
+    let h = write(&mut fs, file, "审计内容".as_bytes());
+    assert_eq!(fs.read_file(h).unwrap(), "审计内容".as_bytes());
+    fs.close(h);
+
+    let entries = fs.read_dir(dir).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "Y3xP8BW1-模板审计工作方案 (终稿).docx");
+    assert!(!entries[0].is_dir);
+    assert_eq!(fs.stat(file).unwrap().size, "审计内容".len() as u64);
+
+    fs.remove_file(file).unwrap();
+    fs.remove_dir(dir).unwrap();
+}

@@ -587,10 +587,13 @@ fn tar_add_dir(
     let header = make_tar_header(&dir_name, 0, b'5');
     tar_data.extend_from_slice(&header);
 
-    let Ok(entries) = ctx.fs.read_dir(full_path) else {
-        let msg = format!("tar: cannot read directory '{name}': I/O error\n");
-        ctx.output.stderr(msg.as_bytes());
-        return 1;
+    let entries = match ctx.fs.read_dir(full_path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            let msg = format!("tar: cannot read directory '{name}': {err}\n");
+            ctx.output.stderr(msg.as_bytes());
+            return 1;
+        }
     };
 
     for entry in entries {
@@ -706,9 +709,32 @@ fn parse_tar_entry_header(
     }))
 }
 
+/// Create `dir` and any missing parent directories one component at a time so
+/// single-level `Vfs::create_dir` backends (such as `HostFsBridge`) work when
+/// extracting archives that omit intermediate directory entries.
+fn ensure_dir_chain(fs: &mut wasmsh_fs::BackendFs, dir: &str) -> Result<(), wasmsh_fs::FsError> {
+    let mut cur = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty()) {
+        cur.push('/');
+        cur.push_str(part);
+        match fs.stat(&cur) {
+            Ok(meta) if meta.is_dir => {}
+            Ok(_) => return Err(wasmsh_fs::FsError::NotADirectory(cur)),
+            Err(_) => {
+                if let Err(err) = fs.create_dir(&cur) {
+                    if !fs.stat(&cur).is_ok_and(|m| m.is_dir) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_dir_entry(ctx: &mut UtilContext<'_>, full: &str, name: &str) {
-    if ctx.fs.create_dir(full).is_err() && ctx.fs.stat(full).is_err() {
-        let msg = format!("tar: cannot create directory '{name}'\n");
+    if let Err(err) = ensure_dir_chain(ctx.fs, full) {
+        let msg = format!("tar: cannot create directory '{name}': {err}\n");
         ctx.output.stderr(msg.as_bytes());
     }
 }
@@ -718,13 +744,11 @@ fn ensure_parent_dir(ctx: &mut UtilContext<'_>, full: &str, name: &str) {
         return;
     };
     let parent = &full[..slash_pos];
-    if !parent.is_empty()
-        && ctx.fs.stat(parent).is_err()
-        && ctx.fs.create_dir(parent).is_err()
-        && ctx.fs.stat(parent).is_err()
-    {
-        let msg = format!("tar: cannot create directory for '{name}'\n");
-        ctx.output.stderr(msg.as_bytes());
+    if !parent.is_empty() {
+        if let Err(err) = ensure_dir_chain(ctx.fs, parent) {
+            let msg = format!("tar: cannot create directory for '{name}': {err}\n");
+            ctx.output.stderr(msg.as_bytes());
+        }
     }
 }
 
@@ -859,7 +883,7 @@ pub(crate) fn util_unzip(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
         }
     };
 
-    let base_dir = unzip_base_dir(ctx, opts.dest_dir.as_deref());
+    let base_dir = unzip_base_dir(ctx, opts.dest_dir.as_deref(), opts.list_only);
 
     unzip_emit_list_header(ctx, opts.list_only, opts.quiet);
 
@@ -1019,10 +1043,12 @@ fn unzip_apply_post_archive_dest(dest_dir: &mut Option<String>, rest: &[&str]) {
     }
 }
 
-fn unzip_base_dir(ctx: &mut UtilContext<'_>, dest_dir: Option<&str>) -> String {
+fn unzip_base_dir(ctx: &mut UtilContext<'_>, dest_dir: Option<&str>, list_only: bool) -> String {
     if let Some(dest) = dest_dir {
         let full = resolve_path(ctx.cwd, dest);
-        let _ = ctx.fs.create_dir(&full);
+        if !list_only {
+            let _ = ensure_dir_chain(ctx.fs, &full);
+        }
         full
     } else {
         ctx.cwd.to_string()
@@ -1073,7 +1099,12 @@ fn unzip_check_traversal(
     raw_name: &str,
     base_dir: &str,
 ) -> bool {
-    if full.starts_with(base_dir) {
+    let within = base_dir == "/"
+        || full == base_dir
+        || full
+            .strip_prefix(base_dir)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if within {
         return true;
     }
     let msg = format!("unzip: skipping '{raw_name}': path traversal detected\n");
@@ -1085,13 +1116,13 @@ fn unzip_ensure_parent(ctx: &mut UtilContext<'_>, full: &str) {
     if let Some(slash_pos) = full.rfind('/') {
         let parent = &full[..slash_pos];
         if !parent.is_empty() && ctx.fs.stat(parent).is_err() {
-            let _ = ctx.fs.create_dir(parent);
+            let _ = ensure_dir_chain(ctx.fs, parent);
         }
     }
 }
 
 fn unzip_extract_dir(ctx: &mut UtilContext<'_>, full: &str, name: &str, quiet: bool) {
-    let _ = ctx.fs.create_dir(full);
+    let _ = ensure_dir_chain(ctx.fs, full);
     if !quiet {
         let msg = format!("   creating: {name}\n");
         ctx.output.stdout(msg.as_bytes());
@@ -2066,5 +2097,132 @@ mod tests {
         assert_eq!(status, 1);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.is_empty(), "expected error for corrupt tar");
+    }
+
+    #[test]
+    fn unzip_creates_nested_parents_on_single_level_host_bridge() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use wasmsh_fs::{DirEntry, FsError, HostFsBridge, Metadata};
+
+        struct StrictHost {
+            nodes: Mutex<BTreeMap<String, Option<Vec<u8>>>>,
+        }
+
+        impl StrictHost {
+            fn parent_of(path: &str) -> &str {
+                match path.rfind('/') {
+                    Some(0) | None => "/",
+                    Some(pos) => &path[..pos],
+                }
+            }
+        }
+
+        impl HostFsBridge for StrictHost {
+            fn stat(&self, path: &str) -> Result<Metadata, FsError> {
+                let nodes = self.nodes.lock().unwrap();
+                let entry = nodes.get(path).ok_or_else(|| FsError::NotFound(path.into()))?;
+                Ok(Metadata {
+                    is_dir: entry.is_none(),
+                    is_symlink: false,
+                    size: entry.as_ref().map_or(0, |d| d.len() as u64),
+                    mode: if entry.is_none() { 0o755 } else { 0o644 },
+                })
+            }
+            fn lstat(&self, path: &str) -> Result<Metadata, FsError> {
+                self.stat(path)
+            }
+            fn read_dir(&self, path: &str) -> Result<Vec<DirEntry>, FsError> {
+                let nodes = self.nodes.lock().unwrap();
+                if !nodes.contains_key(path) {
+                    return Err(FsError::NotFound(path.into()));
+                }
+                Ok(Vec::new())
+            }
+            fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+                let nodes = self.nodes.lock().unwrap();
+                nodes
+                    .get(path)
+                    .ok_or_else(|| FsError::NotFound(path.into()))?
+                    .clone()
+                    .ok_or_else(|| FsError::IsADirectory(path.into()))
+            }
+            fn write_file(&self, path: &str, data: &[u8], _create_new: bool) -> Result<(), FsError> {
+                let mut nodes = self.nodes.lock().unwrap();
+                let parent = Self::parent_of(path);
+                if !matches!(nodes.get(parent), Some(None)) {
+                    return Err(FsError::NotFound(parent.into()));
+                }
+                nodes.insert(path.into(), Some(data.to_vec()));
+                Ok(())
+            }
+            fn append_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
+                let mut nodes = self.nodes.lock().unwrap();
+                let Some(Some(buf)) = nodes.get_mut(path) else {
+                    return Err(FsError::NotFound(path.into()));
+                };
+                buf.extend_from_slice(data);
+                Ok(())
+            }
+            fn create_dir(&self, path: &str) -> Result<(), FsError> {
+                let mut nodes = self.nodes.lock().unwrap();
+                let parent = Self::parent_of(path);
+                if !matches!(nodes.get(parent), Some(None)) {
+                    return Err(FsError::NotFound(parent.into()));
+                }
+                if nodes.contains_key(path) {
+                    return Err(FsError::AlreadyExists(path.into()));
+                }
+                nodes.insert(path.into(), None);
+                Ok(())
+            }
+            fn remove_file(&self, path: &str) -> Result<(), FsError> {
+                self.nodes
+                    .lock()
+                    .unwrap()
+                    .remove(path)
+                    .ok_or_else(|| FsError::NotFound(path.into()))?;
+                Ok(())
+            }
+            fn remove_dir(&self, path: &str) -> Result<(), FsError> {
+                self.remove_file(path)
+            }
+            fn set_mode(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
+                Ok(())
+            }
+        }
+
+        let mut initial = BTreeMap::new();
+        initial.insert("/".into(), None);
+        initial.insert("/workspace".into(), None);
+        let zip_data = make_stored_zip("word/_rels/中文说明.xml", "审计内容".as_bytes());
+        initial.insert("/workspace/模板审计工作方案.docx".into(), Some(zip_data));
+
+        let host = Arc::new(StrictHost {
+            nodes: Mutex::new(initial),
+        });
+        let mut fs = BackendFs::new();
+        fs.set_host_bridge(host.clone());
+
+        let (status, out) = run_unzip(
+            &[
+                "unzip",
+                "/workspace/模板审计工作方案.docx",
+                "-d",
+                "/workspace/解压输出/嵌套目录",
+            ],
+            &mut fs,
+        );
+        assert_eq!(
+            status,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            host.read_file("/workspace/解压输出/嵌套目录/word/_rels/中文说明.xml")
+                .unwrap(),
+            "审计内容".as_bytes()
+        );
     }
 }

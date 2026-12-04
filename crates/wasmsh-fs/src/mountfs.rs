@@ -40,6 +40,8 @@ struct HostOpenFile {
 }
 
 const HOST_HANDLE: u64 = 1 << 63;
+const PRIVATE_ROOTS: &[&str] = &["/tmp", "/dev", "/proc"];
+const PRIVATE_ROOT_NAMES: &[&str] = &["tmp", "dev", "proc"];
 
 /// A memory filesystem with an optional direct host bridge.
 ///
@@ -59,6 +61,7 @@ impl std::fmt::Debug for MountVfs {
             .field("mem", &self.mem)
             .field("has_host_bridge", &self.bridge.is_some())
             .field("handles", &self.handles)
+            .field("next_handle", &self.next_handle)
             .finish()
     }
 }
@@ -84,7 +87,7 @@ impl MountVfs {
     /// Route non-temporary paths to the supplied host.
     pub fn set_host_bridge(&mut self, bridge: Arc<dyn HostFsBridge>) {
         self.handles.clear();
-        for path in ["/tmp", "/dev", "/proc"] {
+        for path in PRIVATE_ROOTS {
             let _ = self.mem.create_dir(path);
         }
         self.bridge = Some(bridge);
@@ -99,7 +102,7 @@ impl MountVfs {
     fn host_path(&self, path: &str) -> Option<String> {
         self.bridge.as_ref()?;
         let path = normalize_path(path);
-        if ["/tmp", "/dev", "/proc"].iter().any(|root| {
+        if PRIVATE_ROOTS.iter().any(|root| {
             path == *root
                 || path
                     .strip_prefix(root)
@@ -295,7 +298,9 @@ impl Vfs for MountVfs {
             .map(|entry| (entry.name.clone(), entry))
             .collect();
         for entry in self.mem.read_dir("/")? {
-            merged.insert(entry.name.clone(), entry);
+            if PRIVATE_ROOT_NAMES.contains(&entry.name.as_str()) {
+                merged.insert(entry.name.clone(), entry);
+            }
         }
         Ok(merged.into_values().collect())
     }

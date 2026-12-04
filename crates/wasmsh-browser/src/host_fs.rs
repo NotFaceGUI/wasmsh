@@ -55,6 +55,7 @@ impl JsHostFsBridge {
             .unwrap_or_default();
         let message = field(&result, "error")?
             .as_string()
+            .filter(|msg| !msg.is_empty())
             .unwrap_or_else(|| format!("{op}: {path}"));
         Err(match kind.as_str() {
             "not_found" => FsError::NotFound(message),
@@ -126,10 +127,16 @@ impl HostFsBridge for JsHostFsBridge {
         entries
             .iter()
             .map(|entry| {
+                let name = field(&entry, "name")?.as_string().ok_or_else(|| {
+                    FsError::Io("filesystem entry name must be a string".into())
+                })?;
+                if name.is_empty() {
+                    return Err(FsError::Io(
+                        "filesystem entry name must be non-empty".into(),
+                    ));
+                }
                 Ok(DirEntry {
-                    name: field(&entry, "name")?.as_string().ok_or_else(|| {
-                        FsError::Io("filesystem entry name must be a string".into())
-                    })?,
+                    name,
                     is_dir: boolean(&entry, "is_dir")?,
                     is_symlink: boolean(&entry, "is_symlink")?,
                 })
