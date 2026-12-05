@@ -3490,16 +3490,19 @@ mod tests {
     #[test]
     fn utf8_prefix_suffix_strip_and_glob_substitution_do_not_panic() {
         let mut state = ShellState::new();
-        state.set_var(
-            "P".into(),
-            "/附件/Y3xP8BW1-模板审计工作方案.docx".into(),
-        );
+        state.set_var("P".into(), "/附件/Y3xP8BW1-模板审计工作方案.docx".into());
         assert_eq!(
-            expand_word(&make_word(vec![WordPart::Parameter("P##*/".into())]), &mut state),
+            expand_word(
+                &make_word(vec![WordPart::Parameter("P##*/".into())]),
+                &mut state
+            ),
             "Y3xP8BW1-模板审计工作方案.docx"
         );
         assert_eq!(
-            expand_word(&make_word(vec![WordPart::Parameter("P%.*".into())]), &mut state),
+            expand_word(
+                &make_word(vec![WordPart::Parameter("P%.*".into())]),
+                &mut state
+            ),
             "/附件/Y3xP8BW1-模板审计工作方案"
         );
         assert_eq!(
@@ -3541,7 +3544,10 @@ mod tests {
         let mut state = ShellState::new();
         state.set_var("X".into(), "中文\\n测试\\中".into());
         assert_eq!(
-            expand_word(&make_word(vec![WordPart::Parameter("X@E".into())]), &mut state),
+            expand_word(
+                &make_word(vec![WordPart::Parameter("X@E".into())]),
+                &mut state
+            ),
             "中文\n测试\\中"
         );
         state.set_var("HEX".into(), "\\xe4\\xb8\\xad".into());
@@ -3554,7 +3560,10 @@ mod tests {
         );
         state.set_var("CN".into(), "模板审计".into());
         assert_eq!(
-            expand_word(&make_word(vec![WordPart::Parameter("#CN".into())]), &mut state),
+            expand_word(
+                &make_word(vec![WordPart::Parameter("#CN".into())]),
+                &mut state
+            ),
             "4"
         );
     }

@@ -1795,13 +1795,21 @@ mod tests {
             fn lstat(&self, path: &str) -> Result<wasmsh_fs::Metadata, wasmsh_fs::FsError> {
                 self.stat(path)
             }
-            fn read_dir(&self, _path: &str) -> Result<Vec<wasmsh_fs::DirEntry>, wasmsh_fs::FsError> {
+            fn read_dir(
+                &self,
+                _path: &str,
+            ) -> Result<Vec<wasmsh_fs::DirEntry>, wasmsh_fs::FsError> {
                 Err(self.0.clone())
             }
             fn read_file(&self, path: &str) -> Result<Vec<u8>, wasmsh_fs::FsError> {
                 Err(wasmsh_fs::FsError::NotFound(path.into()))
             }
-            fn write_file(&self, path: &str, _data: &[u8], _create_new: bool) -> Result<(), wasmsh_fs::FsError> {
+            fn write_file(
+                &self,
+                path: &str,
+                _data: &[u8],
+                _create_new: bool,
+            ) -> Result<(), wasmsh_fs::FsError> {
                 Err(wasmsh_fs::FsError::PermissionDenied(path.into()))
             }
             fn append_file(&self, path: &str, _data: &[u8]) -> Result<(), wasmsh_fs::FsError> {

@@ -434,8 +434,7 @@ fn parse_ansi_c_quoted(text: &str, pos: &mut usize) -> String {
         push_next_char_bytes(text, pos, &mut result);
     }
 
-    String::from_utf8(result)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8(result).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Process a single ANSI-C escape sequence (pos is at the character after `\`).
@@ -780,7 +779,10 @@ mod tests {
 
     #[test]
     fn utf8_unquoted_and_escaped_literal() {
-        assert_eq!(parse_word_parts("模板审计.docx"), vec![lit("模板审计.docx")]);
+        assert_eq!(
+            parse_word_parts("模板审计.docx"),
+            vec![lit("模板审计.docx")]
+        );
         assert_eq!(parse_word_parts("前\\中后"), vec![lit("前中后")]);
     }
 

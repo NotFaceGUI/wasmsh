@@ -123,8 +123,7 @@ impl Regex {
                 if let Some((rel_start, rel_end)) = caps[0] {
                     if rel_start == 0 {
                         Some((caps, rel_start, rel_end))
-                    } else if let Some(anchored) =
-                        self.anchored_search(sub, rel_start, allow_start)
+                    } else if let Some(anchored) = self.anchored_search(sub, rel_start, allow_start)
                     {
                         Some(anchored)
                     } else {
@@ -220,11 +219,7 @@ impl Regex {
             if abs_end > abs_start {
                 cursor = abs_end;
             } else if abs_end < subject.len() {
-                cursor = abs_end
-                    + subject[abs_end..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
+                cursor = abs_end + subject[abs_end..].chars().next().map_or(1, char::len_utf8);
             } else {
                 break;
             }
@@ -297,10 +292,7 @@ impl Regex {
                     out.push_str(&subject[cursor..abs_end]);
                     cursor = abs_end;
                 } else if abs_end < subject.len() {
-                    let step = subject[abs_end..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
+                    let step = subject[abs_end..].chars().next().map_or(1, char::len_utf8);
                     out.push_str(&subject[cursor..abs_end + step]);
                     cursor = abs_end + step;
                 } else {

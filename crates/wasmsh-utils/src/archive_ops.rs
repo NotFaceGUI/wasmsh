@@ -2121,7 +2121,9 @@ mod tests {
         impl HostFsBridge for StrictHost {
             fn stat(&self, path: &str) -> Result<Metadata, FsError> {
                 let nodes = self.nodes.lock().unwrap();
-                let entry = nodes.get(path).ok_or_else(|| FsError::NotFound(path.into()))?;
+                let entry = nodes
+                    .get(path)
+                    .ok_or_else(|| FsError::NotFound(path.into()))?;
                 Ok(Metadata {
                     is_dir: entry.is_none(),
                     is_symlink: false,
@@ -2147,7 +2149,12 @@ mod tests {
                     .clone()
                     .ok_or_else(|| FsError::IsADirectory(path.into()))
             }
-            fn write_file(&self, path: &str, data: &[u8], _create_new: bool) -> Result<(), FsError> {
+            fn write_file(
+                &self,
+                path: &str,
+                data: &[u8],
+                _create_new: bool,
+            ) -> Result<(), FsError> {
                 let mut nodes = self.nodes.lock().unwrap();
                 let parent = Self::parent_of(path);
                 if !matches!(nodes.get(parent), Some(None)) {

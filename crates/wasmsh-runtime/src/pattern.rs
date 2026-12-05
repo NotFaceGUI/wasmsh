@@ -195,8 +195,12 @@ fn regex_dispatch_group_quant(
     quant: Option<char>,
 ) -> Option<usize> {
     match quant {
-        Some('+') => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 1),
-        Some('*') => regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 0),
+        Some('+') => {
+            regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 1)
+        }
+        Some('*') => {
+            regex_match_group_rep(text, ti, after_quant, must_end, captures, alternatives, 0)
+        }
         Some('?') => regex_match_group_opt(text, ti, after_quant, must_end, captures, alternatives),
         _ => regex_match_group_exact(text, ti, rest, must_end, captures, alternatives),
     }
@@ -1045,7 +1049,10 @@ mod tests {
             Some(vec!["中".to_string()])
         );
         assert_eq!(
-            regex_match_with_captures("Y3xP8BW1-模板审计工作方案.docx", r"^([A-Za-z0-9]+)-(.+)\.docx$"),
+            regex_match_with_captures(
+                "Y3xP8BW1-模板审计工作方案.docx",
+                r"^([A-Za-z0-9]+)-(.+)\.docx$"
+            ),
             Some(vec![
                 "Y3xP8BW1-模板审计工作方案.docx".to_string(),
                 "Y3xP8BW1".to_string(),

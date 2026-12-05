@@ -3591,7 +3591,7 @@ mod wasm_bindings {
 
         /// Route filesystem operations directly to a synchronous host callback.
         /// Install after init; temporary paths stay private in memory.
-        /// The callback receives (op, path, arg, Uint8Array) and returns an object.
+        /// The callback receives `(op, path, arg, Uint8Array)` and returns an object.
         pub fn set_fs_callback(&mut self, callback: js_sys::Function) -> bool {
             self.runtime.set_host_fs_bridge(std::sync::Arc::new(
                 crate::host_fs::JsHostFsBridge::new(callback),

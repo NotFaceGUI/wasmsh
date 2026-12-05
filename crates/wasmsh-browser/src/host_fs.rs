@@ -127,9 +127,9 @@ impl HostFsBridge for JsHostFsBridge {
         entries
             .iter()
             .map(|entry| {
-                let name = field(&entry, "name")?.as_string().ok_or_else(|| {
-                    FsError::Io("filesystem entry name must be a string".into())
-                })?;
+                let name = field(&entry, "name")?
+                    .as_string()
+                    .ok_or_else(|| FsError::Io("filesystem entry name must be a string".into()))?;
                 if name.is_empty() {
                     return Err(FsError::Io(
                         "filesystem entry name must be non-empty".into(),
