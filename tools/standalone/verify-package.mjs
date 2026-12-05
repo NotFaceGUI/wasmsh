@@ -4,14 +4,79 @@ import { join, relative } from "node:path";
 
 const packageRoot = process.argv[2];
 if (!packageRoot) {
-  throw new Error("usage: verify-package.mjs <package-root>");
+  throw new Error("usage: verify-package.mjs <package-root> | --wasm <file.wasm>");
 }
 
 const targets = ["web", "nodejs", "bundler"];
 const forbiddenPath = /pyodide|python_stdlib|cpython|micropip|\.whl/i;
+const allowedAbsoluteRustSourcePrefix =
+  /^\/(?:cargo|rustc|rust|rustup|wasmsh|build|crates)(?:[\\/]|$)/;
+const forbiddenHostPathPatterns = [
+  {
+    name: "Windows drive path",
+    regex: /(?:^|[^A-Za-z0-9_])[A-Za-z]:\\[^\x00-\x1f"<>|*?]{2,160}/,
+  },
+  {
+    name: "Windows slash drive path",
+    regex: /(?:^|[^A-Za-z0-9_.\-:])[A-Za-z]:\/(?!\/)[^\x00-\x1f"<>|*?:/\\]{1,80}[\\/]/,
+  },
+  {
+    name: "macOS user home path",
+    regex: /\/Users\/[A-Za-z0-9._-]+\//,
+  },
+  {
+    name: "Linux host home path",
+    regex: /\/(?:root|home\/runner)\/|\/home\/(?!(?:home\/|user\/(?:tmp|dev|proc|bin|usr|cargo|rustc|rust|crates)\b))[A-Za-z0-9._-]+\/[A-Za-z0-9_.+:@/\\-]{1,200}\.rs\b/,
+  },
+  {
+    name: "Cargo or Rustup dot-directory path",
+    regex: /(?:^|[^A-Za-z0-9_])\.(?:cargo|rustup)[\\/]/,
+  },
+  {
+    name: "unremapped Rust sysroot source path",
+    regex: /rustlib[\\/]src[\\/]rust[\\/]/,
+  },
+  {
+    name: "CI hostedtoolcache path",
+    regex: /\/hostedtoolcache\//,
+  },
+];
 
 function fail(message) {
   throw new Error(`standalone package verification failed: ${message}`);
+}
+
+function assertCleanWasm(wasmBytes, label) {
+  const magic = wasmBytes.subarray(0, 4).toString("hex");
+  if (magic !== "0061736d") fail(`${label} has an invalid WASM magic header`);
+
+  const text = wasmBytes.toString("latin1");
+  for (const { name, regex } of forbiddenHostPathPatterns) {
+    const match = text.match(regex);
+    if (match) {
+      fail(`${label} leaks host path (${name}: ${match[0].trim()})`);
+    }
+  }
+
+  const rustSources =
+    text.match(/[A-Za-z0-9_.+:@/\\-]{3,240}\.rs\b/g) || [];
+  for (const sourcePath of new Set(rustSources)) {
+    if (
+      (/^[A-Za-z]:[\\/]/.test(sourcePath) || sourcePath.startsWith("/")) &&
+      !allowedAbsoluteRustSourcePrefix.test(sourcePath)
+    ) {
+      fail(`${label} leaks unremapped Rust source path: ${sourcePath}`);
+    }
+  }
+}
+
+if (packageRoot === "--wasm") {
+  const wasmFile = process.argv[3];
+  if (!wasmFile) fail("missing .wasm path after --wasm");
+  if (!existsSync(wasmFile)) fail(`missing WASM file ${wasmFile}`);
+  assertCleanWasm(readFileSync(wasmFile), wasmFile);
+  console.log(`verified WASM binary without host path leaks: ${wasmFile}`);
+  process.exit(0);
 }
 
 function pinnedVersion(name) {
@@ -56,8 +121,7 @@ for (const target of targets) {
     fail(`${target} package metadata has no version`);
   }
 
-  const magic = readFileSync(wasm[0]).subarray(0, 4).toString("hex");
-  if (magic !== "0061736d") fail(`${target} WASM has an invalid magic header`);
+  assertCleanWasm(readFileSync(wasm[0]), `${target} WASM (${relative(packageRoot, wasm[0])})`);
 }
 
 for (const file of filesUnder(packageRoot)) {

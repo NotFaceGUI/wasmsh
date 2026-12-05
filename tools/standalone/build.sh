@@ -56,6 +56,91 @@ esac
 
 mkdir -p "$OUT_DIR"
 
+native_path() {
+  local p="${1%$'\r'}"
+  [ -n "$p" ] || return 0
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p" | tr -d '\r'
+  else
+    printf '%s' "$p"
+  fi
+}
+
+# Strip local host absolute paths (home, repo, rustup/sysroot, cargo registry)
+# from panic/location metadata embedded in the release WASM binary while
+# preserving any caller-supplied RUSTFLAGS (e.g. "-D warnings" in CI).
+rustflags=()
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+  while IFS= read -r -d $'\x1f' flag; do
+    rustflags+=("$flag")
+  done < <(printf '%s\x1f' "$CARGO_ENCODED_RUSTFLAGS")
+elif [ -n "${RUSTFLAGS:-}" ]; then
+  set -f
+  # shellcheck disable=SC2206
+  rustflags=( $RUSTFLAGS )
+  set +f
+fi
+
+remap_seen=()
+add_remap() {
+  local raw_from="$1"
+  local to="$2"
+  [ -n "$raw_from" ] || return 0
+  local from
+  from="$(native_path "$raw_from")"
+  while [ "${#from}" -gt 1 ] && [[ "$from" == */ || "$from" == *\\ ]]; do
+    from="${from%?}"
+  done
+  case "$from" in
+    ""|"/"|[A-Za-z]:) return 0 ;;
+  esac
+  local entry="${from}=${to}"
+  local existing
+  for existing in "${remap_seen[@]+"${remap_seen[@]}"}"; do
+    [ "$existing" = "$entry" ] && return 0
+  done
+  remap_seen+=("$entry")
+  rustflags+=("--remap-path-prefix=${entry}")
+}
+
+# rustc evaluates --remap-path-prefix in reverse order (last match wins),
+# so register broadest prefixes first and most specific prefixes last.
+REPO_ROOT_REAL="$(cd "$REPO_ROOT" && pwd -P)"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
+RUSTUP_HOME_DIR="${RUSTUP_HOME:-${HOME:+$HOME/.rustup}}"
+RUSTC_SYSROOT="$(rustc --print sysroot | tr -d '\r')"
+
+add_remap "${HOME:-}" "/build"
+add_remap "${USERPROFILE:-}" "/build"
+add_remap "${CARGO_TARGET_DIR:-}" "/target"
+add_remap "$REPO_ROOT" "/wasmsh"
+add_remap "$REPO_ROOT_REAL" "/wasmsh"
+add_remap "$RUSTUP_HOME_DIR" "/rustup"
+add_remap "$RUSTC_SYSROOT" "/rust"
+if [ -n "$RUSTC_SYSROOT" ]; then
+  add_remap "$RUSTC_SYSROOT/lib/rustlib/src/rust" "/rustc"
+fi
+add_remap "$CARGO_HOME_DIR" "/cargo"
+if [ -n "$CARGO_HOME_DIR" ]; then
+  add_remap "$CARGO_HOME_DIR/git/checkouts" "/cargo/git/checkouts"
+  add_remap "$CARGO_HOME_DIR/registry/src" "/cargo/registry/src"
+  cargo_home_fs="$CARGO_HOME_DIR"
+  if command -v cygpath >/dev/null 2>&1; then
+    cargo_home_fs="$(cygpath -u "$CARGO_HOME_DIR" | tr -d '\r')"
+  fi
+  if [ -d "$cargo_home_fs/registry/src" ]; then
+    for registry_dir in "$cargo_home_fs/registry/src"/*; do
+      [ -d "$registry_dir" ] || continue
+      add_remap "$registry_dir" "/cargo/registry/src"
+    done
+  fi
+fi
+
+if [ "${#rustflags[@]}" -gt 0 ]; then
+  CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${rustflags[*]}")"
+  export CARGO_ENCODED_RUSTFLAGS
+fi
+
 for target in bundler web nodejs; do
   target_dir="$OUT_DIR/$target"
   rm -rf "$target_dir"
