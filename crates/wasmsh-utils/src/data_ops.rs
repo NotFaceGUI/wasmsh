@@ -152,7 +152,7 @@ pub(crate) fn util_expr(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     }
     // 2-arg forms: length STRING
     if args.len() == 2 && args[0] == "length" {
-        let len = i64::try_from(args[1].len()).unwrap_or(i64::MAX);
+        let len = i64::try_from(args[1].chars().count()).unwrap_or(i64::MAX);
         return expr_emit_result(ctx, len);
     }
     // 3-arg forms: binary ops, match, index
@@ -297,7 +297,7 @@ fn expr_match(ctx: &mut UtilContext<'_>, string: &str, pattern: &str) -> i32 {
         }
     };
     let len = match re.find(string) {
-        Some((0, end)) => end,
+        Some((0, end)) => string[..end].chars().count(),
         _ => 0,
     };
     expr_emit_result(ctx, i64::try_from(len).unwrap_or(i64::MAX))
@@ -681,4 +681,48 @@ pub(crate) fn util_base64(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
         base64_encode_stream(ctx, args, flags.wrap_col)
     };
     i32::from(result.is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{UtilContext, VecOutput};
+    use wasmsh_fs::BackendFs;
+
+    fn run_expr(argv: &[&str]) -> (i32, String, String) {
+        let mut fs = BackendFs::new();
+        let mut output = VecOutput::default();
+        let status = {
+            let mut ctx = UtilContext {
+                fs: &mut fs,
+                output: &mut output,
+                cwd: "/",
+                stdin: None,
+                state: None,
+                network: None,
+                clock: None,
+            };
+            util_expr(&mut ctx, argv)
+        };
+        (
+            status,
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    }
+
+    #[test]
+    fn expr_length_and_match_count_utf8_chars() {
+        let (status, out, err) = run_expr(&["expr", "length", "功能点解析"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "5\n");
+
+        let (status, out, err) = run_expr(&["expr", "match", "功能点abc", "功能点"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "3\n");
+
+        let (status, out, err) = run_expr(&["expr", "substr", "功能点解析", "2", "3"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "能点解\n");
+    }
 }

@@ -2362,6 +2362,7 @@ struct TeeTarget {
 struct StreamingWcFlags {
     lines: bool,
     words: bool,
+    chars: bool,
     bytes: bool,
     max_line_length: bool,
 }
@@ -2375,6 +2376,7 @@ struct WcStreamReader<R> {
     finalized: bool,
     lines: usize,
     words: usize,
+    chars: usize,
     bytes: usize,
     max_line_length: usize,
     current_line_length: usize,
@@ -2409,6 +2411,7 @@ impl<R> WcStreamReader<R> {
             finalized: false,
             lines: 0,
             words: 0,
+            chars: 0,
             bytes: 0,
             max_line_length: 0,
             current_line_length: 0,
@@ -2436,6 +2439,10 @@ impl<R> WcStreamReader<R> {
         self.saw_input = true;
         self.bytes += chunk.len();
         for &byte in chunk {
+            let is_utf8_lead = (byte & 0xC0) != 0x80;
+            if is_utf8_lead {
+                self.chars += 1;
+            }
             let is_whitespace = byte.is_ascii_whitespace();
             if is_whitespace {
                 self.in_word = false;
@@ -2450,7 +2457,9 @@ impl<R> WcStreamReader<R> {
                 self.current_line_length = 0;
                 self.ended_with_newline = true;
             } else {
-                self.current_line_length += 1;
+                if is_utf8_lead {
+                    self.current_line_length += 1;
+                }
                 self.ended_with_newline = false;
             }
         }
@@ -2468,6 +2477,7 @@ impl<R> WcStreamReader<R> {
 
         let columns = usize::from(self.flags.lines)
             + usize::from(self.flags.words)
+            + usize::from(self.flags.chars)
             + usize::from(self.flags.bytes)
             + usize::from(self.flags.max_line_length);
         // A pipe's size is unknown, so GNU wc pads a multi-column result to a
@@ -2489,6 +2499,9 @@ impl<R> WcStreamReader<R> {
             if self.flags.words {
                 consider(self.words);
             }
+            if self.flags.chars {
+                consider(self.chars);
+            }
             if self.flags.bytes {
                 consider(self.bytes);
             }
@@ -2507,6 +2520,9 @@ impl<R> WcStreamReader<R> {
         }
         if self.flags.words {
             parts.push(fmt(self.words));
+        }
+        if self.flags.chars {
+            parts.push(fmt(self.chars));
         }
         if self.flags.bytes {
             parts.push(fmt(self.bytes));
@@ -7399,22 +7415,23 @@ impl WorkerRuntime {
     ) -> Option<StreamingGrepStep> {
         let arg = args[i].as_str();
         // Glued numeric value: `-A2`, `-B10`, `-C3`, `-m5`.
-        if arg.len() > 2 {
-            let (letter, rest) = arg.split_at(2);
-            if matches!(letter, "-A" | "-B" | "-C" | "-m") {
-                let n: usize = rest.parse().ok()?;
-                match letter {
-                    "-A" => flags.after_context = n,
-                    "-B" => flags.before_context = n,
-                    "-C" => {
-                        flags.before_context = n;
-                        flags.after_context = n;
-                    }
-                    "-m" => flags.max_count = Some(n),
-                    _ => unreachable!(),
+        if let Some((letter, rest)) = ["-A", "-B", "-C", "-m"].into_iter().find_map(|prefix| {
+            arg.strip_prefix(prefix)
+                .filter(|r| !r.is_empty())
+                .map(|r| (prefix, r))
+        }) {
+            let n: usize = rest.parse().ok()?;
+            match letter {
+                "-A" => flags.after_context = n,
+                "-B" => flags.before_context = n,
+                "-C" => {
+                    flags.before_context = n;
+                    flags.after_context = n;
                 }
-                return Some(StreamingGrepStep::Advance(1));
+                "-m" => flags.max_count = Some(n),
+                _ => unreachable!(),
             }
+            return Some(StreamingGrepStep::Advance(1));
         }
         let has_next = i + 1 < args.len();
         if !has_next {
@@ -7737,6 +7754,7 @@ impl WorkerRuntime {
         let mut flags = StreamingWcFlags {
             lines: false,
             words: false,
+            chars: false,
             bytes: false,
             max_line_length: false,
         };
@@ -7746,7 +7764,7 @@ impl WorkerRuntime {
                 return None;
             }
         }
-        if !flags.lines && !flags.words && !flags.bytes && !flags.max_line_length {
+        if !flags.lines && !flags.words && !flags.chars && !flags.bytes && !flags.max_line_length {
             flags.lines = true;
             flags.words = true;
             flags.bytes = true;
@@ -7775,7 +7793,8 @@ impl WorkerRuntime {
             match ch {
                 'l' => flags.lines = true,
                 'w' => flags.words = true,
-                'c' | 'm' => flags.bytes = true,
+                'm' => flags.chars = true,
+                'c' => flags.bytes = true,
                 'L' => flags.max_line_length = true,
                 _ => return None,
             }
@@ -14130,5 +14149,40 @@ mod tests {
             get_stdout(&events),
             "Y3xP8BW1:模板审计工作方案\n模板审计工作方案.docx|Y3xP8BW1-模板审计工作方案|Y3xP8BW1-范本审计工作方案.docx|22\n"
         );
+    }
+
+    #[test]
+    fn utf8_grep_wc_sed_fold_awk_expr_work_in_commands_and_pipelines() {
+        let mut runtime = WorkerRuntime::new();
+        runtime.handle_command(HostCommand::Init {
+            step_budget: 0,
+            allowed_hosts: vec![],
+            network_policy: None,
+        });
+
+        let setup = runtime.handle_command(HostCommand::WriteFile {
+            path: "/功能点解析.md".into(),
+            data: "54. 档案节点\n55. 智能问数\n56. 审批流\n"
+                .as_bytes()
+                .to_vec(),
+        });
+        assert_eq!(get_stderr(&setup), "");
+
+        // Exact crash repro: grep with Chinese filename in standalone and pipeline forms.
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "cd / && grep -n '^5[4-8]\\.' 功能点解析.md\ngrep -n '^5[4-8]\\.' 功能点解析.md | tail -n 2\ncat 功能点解析.md | grep 智能问数".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(
+            get_stdout(&events),
+            "1:54. 档案节点\n2:55. 智能问数\n3:56. 审批流\n2:55. 智能问数\n3:56. 审批流\n55. 智能问数\n"
+        );
+
+        // Streaming wc -m / -L, streaming sed y with UTF-8 delimiter, fold, awk, expr.
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "printf '中文\\n功能点\\n' | wc -m\nprintf '中文\\n功能点\\n' | wc -L\necho '甲乙' | sed 'y，甲乙，丙丁，' | cat\necho '功能点解析' | fold -w 2\nexpr length '功能点解析'".into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(get_stdout(&events), "7\n3\n丙丁\n功能\n点解\n析\n5\n");
     }
 }

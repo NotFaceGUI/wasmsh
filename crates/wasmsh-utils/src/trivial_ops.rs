@@ -818,12 +818,12 @@ fn parse_fold_inline_width(arg: &str, current: usize) -> usize {
         .unwrap_or(current)
 }
 
-fn fold_hard_break(ctx: &mut UtilContext<'_>, line: &str, width: usize) {
-    let bytes = line.as_bytes();
+fn fold_hard_break(ctx: &mut UtilContext<'_>, chars: &[char], width: usize) {
     let mut pos = 0;
-    while pos < bytes.len() {
-        let end = (pos + width).min(bytes.len());
-        ctx.output.stdout(&bytes[pos..end]);
+    while pos < chars.len() {
+        let end = (pos + width).min(chars.len());
+        let chunk: String = chars[pos..end].iter().collect();
+        ctx.output.stdout(chunk.as_bytes());
         ctx.output.stdout(b"\n");
         pos = end;
     }
@@ -841,13 +841,14 @@ pub(crate) fn util_fold(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     }
 
     if stream_input_lines(ctx, args, "fold", |line, _had_newline, ctx| {
-        if line.len() <= opts.width {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= opts.width {
             ctx.output.stdout(line.as_bytes());
             ctx.output.stdout(b"\n");
         } else if opts.break_at_spaces {
-            fold_at_spaces(ctx, line, opts.width);
+            fold_at_spaces(ctx, &chars, opts.width);
         } else {
-            fold_hard_break(ctx, line, opts.width);
+            fold_hard_break(ctx, &chars, opts.width);
         }
         Ok(())
     })
@@ -858,30 +859,31 @@ pub(crate) fn util_fold(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     0
 }
 
-fn fold_at_spaces(ctx: &mut UtilContext<'_>, line: &str, width: usize) {
-    let bytes = line.as_bytes();
+fn fold_at_spaces(ctx: &mut UtilContext<'_>, chars: &[char], width: usize) {
     let mut pos = 0;
 
-    while pos < bytes.len() {
-        if pos + width >= bytes.len() {
-            ctx.output.stdout(&bytes[pos..]);
+    while pos < chars.len() {
+        if pos + width >= chars.len() {
+            let chunk: String = chars[pos..].iter().collect();
+            ctx.output.stdout(chunk.as_bytes());
             ctx.output.stdout(b"\n");
             break;
         }
 
         // Find the last space within the width
-        let segment = &bytes[pos..pos + width];
-        let break_pos = match segment.iter().rposition(|&b| b == b' ') {
+        let segment = &chars[pos..pos + width];
+        let break_pos = match segment.iter().rposition(|&c| c == ' ') {
             Some(sp) => sp,
             None => width, // No space found, hard break
         };
 
-        ctx.output.stdout(&bytes[pos..pos + break_pos]);
+        let chunk: String = chars[pos..pos + break_pos].iter().collect();
+        ctx.output.stdout(chunk.as_bytes());
         ctx.output.stdout(b"\n");
 
         pos += break_pos;
         // Skip the space if we broke at one
-        if pos < bytes.len() && bytes[pos] == b' ' {
+        if pos < chars.len() && chars[pos] == ' ' {
             pos += 1;
         }
     }
@@ -2816,5 +2818,30 @@ mod tests {
         let combined: String = stdout.lines().collect::<Vec<_>>().join(" ");
         assert!(combined.contains("quick"));
         assert!(combined.contains("lazy"));
+    }
+
+    #[test]
+    fn fold_preserves_utf8_codepoints() {
+        let mut fs = make_fs_with_file("/cn.txt", "功能点解析\n".as_bytes());
+        let (status, stdout, stderr) = run(util_fold, &["fold", "-w", "2", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, "功能\n点解\n析\n");
+
+        let mut fs2 = make_fs_with_file("/cn_sp.txt", "中文 测试 文本\n".as_bytes());
+        let (status, stdout, stderr) = run(
+            util_fold,
+            &["fold", "-s", "-w", "5", "/cn_sp.txt"],
+            &mut fs2,
+        );
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, "中文\n测试 文本\n");
+
+        let (status, stdout, stderr) = run(
+            util_fold,
+            &["fold", "-s", "-w", "4", "/cn_sp.txt"],
+            &mut fs2,
+        );
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, "中文\n测试\n文本\n");
     }
 }

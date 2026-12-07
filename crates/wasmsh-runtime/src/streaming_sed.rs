@@ -142,12 +142,17 @@ fn parse_streaming_sed_cmd(rest: &str) -> Option<StreamingSedCmd> {
         "q" => return Some(StreamingSedCmd::Quit),
         _ => {}
     }
-    if rest.starts_with("y/") || rest.starts_with("y|") {
-        let delim = rest.as_bytes()[1] as char;
-        let parts: Vec<&str> = rest[2..].split(delim).collect();
-        return (parts.len() >= 2).then(|| {
-            StreamingSedCmd::Transliterate(parts[0].chars().collect(), parts[1].chars().collect())
-        });
+    if let Some(after_y) = rest.strip_prefix('y') {
+        let mut chars = after_y.chars();
+        if let Some(delim) = chars.next().filter(|c| !c.is_whitespace() && *c != '\\') {
+            let parts: Vec<&str> = chars.as_str().split(delim).collect();
+            return (parts.len() >= 2).then(|| {
+                StreamingSedCmd::Transliterate(
+                    parts[0].chars().collect(),
+                    parts[1].chars().collect(),
+                )
+            });
+        }
     }
     if let Some(text) = rest.strip_prefix("a\\") {
         return Some(StreamingSedCmd::AppendText(text.trim_start().to_string()));

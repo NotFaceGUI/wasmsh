@@ -2186,7 +2186,7 @@ impl AwkInterpreter {
         let t = self.eval_expr(&args[1]).to_str();
         #[allow(clippy::cast_precision_loss)]
         match s.find(&t) {
-            Some(pos) => AwkValue::Num((pos + 1) as f64),
+            Some(pos) => AwkValue::Num((s[..pos].chars().count() + 1) as f64),
             None => AwkValue::Num(0.0),
         }
     }
@@ -2299,7 +2299,11 @@ impl AwkInterpreter {
         let s = self.eval_expr(&args[0]).to_str();
         let re = self.eval_regex_or_str(&args[1]);
         match regex_find(&s, &re) {
-            Some((start, end)) => self.set_match_found(start, end),
+            Some((start, end)) => {
+                let char_start = s[..start].chars().count();
+                let char_len = s[start..end].chars().count();
+                self.set_match_found(char_start, char_start + char_len)
+            }
             None => self.set_match_not_found(),
         }
     }
@@ -3341,22 +3345,24 @@ fn format_signed_float(n: f64, abs_formatted: &str, flags: &FormatFlags) -> Stri
 }
 
 fn pad_string(s: &str, width: usize, left_align: bool, pad_ch: char) -> String {
-    if s.len() >= width {
+    let char_len = s.chars().count();
+    if char_len >= width {
         return s.to_string();
     }
+    let pad_len = width - char_len;
     if left_align {
-        return pad_string_left(s, width, pad_ch);
+        return pad_string_left(s, pad_len, pad_ch);
     }
-    pad_string_right(s, width, pad_ch)
+    pad_string_right(s, pad_len, pad_ch)
 }
 
-fn pad_string_left(s: &str, width: usize, pad_ch: char) -> String {
-    let padding: String = std::iter::repeat_n(pad_ch, width - s.len()).collect();
+fn pad_string_left(s: &str, pad_len: usize, pad_ch: char) -> String {
+    let padding: String = std::iter::repeat_n(pad_ch, pad_len).collect();
     format!("{s}{padding}")
 }
 
-fn pad_string_right(s: &str, width: usize, pad_ch: char) -> String {
-    let padding: String = std::iter::repeat_n(pad_ch, width - s.len()).collect();
+fn pad_string_right(s: &str, pad_len: usize, pad_ch: char) -> String {
+    let padding: String = std::iter::repeat_n(pad_ch, pad_len).collect();
     if pad_ch == '0' && has_sign_prefix(s) {
         let (sign, num) = s.split_at(1);
         format!("{sign}{padding}{num}")
@@ -5177,5 +5183,21 @@ END { print count }
         let (status, out, err) = run_awk("{ gsub(/./, \"X\"); print }", "中文\n");
         assert_eq!(status, 0, "{err}");
         assert_eq!(out, "XX\n");
+    }
+
+    #[test]
+    fn awk_index_match_and_printf_use_utf8_char_positions() {
+        let (status, out, err) = run_awk(
+            r#"BEGIN {
+                s = "功能点解析";
+                print index(s, "解析");
+                m = match(s, /点解/);
+                print m, RSTART, RLENGTH, substr(s, RSTART, RLENGTH);
+                printf "[%5s]\n", "中文";
+            }"#,
+            "",
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "4\n3 3 2 点解\n[   中文]\n");
     }
 }

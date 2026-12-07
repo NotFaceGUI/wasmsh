@@ -399,6 +399,15 @@ pub(crate) fn util_tail(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     status
 }
 
+#[derive(Clone, Copy, Default)]
+struct WcCounts {
+    lines: usize,
+    words: usize,
+    chars: usize,
+    bytes: usize,
+    max_line_length: usize,
+}
+
 pub(crate) fn util_wc(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     let (flags, file_args) = parse_wc_flags(&argv[1..]);
 
@@ -417,17 +426,18 @@ pub(crate) fn util_wc(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     // GNU wc computes one column width from the largest displayed count
     // (including the total row), so a small single-file count is unpadded
     // while a multi-file total widens every column. Collect first, then emit.
-    let mut rows: Vec<(Option<&str>, (usize, usize, usize, usize))> = Vec::new();
+    let mut rows: Vec<(Option<&str>, WcCounts)> = Vec::new();
     let mut status = 0;
-    let mut totals = (0usize, 0usize, 0usize, 0usize);
+    let mut totals = WcCounts::default();
     for path in &file_args {
         let full = resolve_path(ctx.cwd, path);
         match open_reader_for_path(ctx, &full, path, "wc") {
             Ok(mut reader) => match wc_measure_reader(&mut reader, ctx.output, "wc") {
                 Ok(stats) => {
-                    totals.0 += stats.0;
-                    totals.1 += stats.1;
-                    totals.2 += stats.2;
+                    totals.lines += stats.lines;
+                    totals.words += stats.words;
+                    totals.chars += stats.chars;
+                    totals.bytes += stats.bytes;
                     rows.push((Some(*path), stats));
                 }
                 Err(_) => status = 1,
@@ -443,10 +453,10 @@ pub(crate) fn util_wc(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
     // displayed value can still be wider.
     let width = wc_column_width(&flags, &rows, totals, show_total);
     for (path, stats) in &rows {
-        wc_emit_row_with_width(ctx.output, *path, &flags, stats, width);
+        wc_emit_row_with_width(ctx.output, *path, &flags, *stats, width);
     }
     if show_total {
-        wc_emit_totals(ctx, totals.0, totals.1, totals.2, &flags, width);
+        wc_emit_totals(ctx, totals, &flags, width);
     }
     status
 }
@@ -456,7 +466,7 @@ fn wc_measure_reader(
     reader: &mut dyn Read,
     output: &mut dyn UtilOutput,
     cmd: &str,
-) -> Result<(usize, usize, usize, usize), i32> {
+) -> Result<WcCounts, i32> {
     let mut stats = WcStats::default();
     let mut buffer = [0u8; 4096];
     loop {
@@ -473,7 +483,7 @@ fn wc_measure_reader(
         }
     }
     stats.finalize();
-    Ok((stats.lines, stats.words, stats.bytes, stats.max_line_length))
+    Ok(stats.counts())
 }
 
 fn wc_digits(n: usize) -> usize {
@@ -488,8 +498,8 @@ fn wc_digits(n: usize) -> usize {
 
 fn wc_column_width(
     flags: &WcFlags,
-    rows: &[(Option<&str>, (usize, usize, usize, usize))],
-    totals: (usize, usize, usize, usize),
+    rows: &[(Option<&str>, WcCounts)],
+    totals: WcCounts,
     show_total: bool,
 ) -> usize {
     // For a single operand there is no total row, so the width is just the
@@ -500,28 +510,34 @@ fn wc_column_width(
     let mut consider = |v: usize| width = width.max(wc_digits(v));
     for (_, stats) in rows {
         if flags.lines {
-            consider(stats.0);
+            consider(stats.lines);
         }
         if flags.words {
-            consider(stats.1);
+            consider(stats.words);
+        }
+        if flags.chars {
+            consider(stats.chars);
         }
         if flags.bytes {
-            consider(stats.2);
+            consider(stats.bytes);
         }
         if flags.max_line_length {
-            consider(stats.3);
+            consider(stats.max_line_length);
         }
     }
     if show_total {
-        consider(totals.2);
+        consider(totals.bytes);
         if flags.lines {
-            consider(totals.0);
+            consider(totals.lines);
         }
         if flags.words {
-            consider(totals.1);
+            consider(totals.words);
+        }
+        if flags.chars {
+            consider(totals.chars);
         }
         if flags.bytes {
-            consider(totals.2);
+            consider(totals.bytes);
         }
     }
     width
@@ -531,6 +547,7 @@ fn wc_column_width(
 struct WcFlags {
     lines: bool,
     words: bool,
+    chars: bool,
     bytes: bool,
     max_line_length: bool,
 }
@@ -538,6 +555,7 @@ struct WcFlags {
 fn parse_wc_flags<'a>(args: &[&'a str]) -> (WcFlags, Vec<&'a str>) {
     let mut show_lines = false;
     let mut show_words = false;
+    let mut show_chars = false;
     let mut show_bytes = false;
     let mut show_max_line = false;
     let mut file_args = Vec::new();
@@ -549,7 +567,8 @@ fn parse_wc_flags<'a>(args: &[&'a str]) -> (WcFlags, Vec<&'a str>) {
                 match ch {
                     'l' => show_lines = true,
                     'w' => show_words = true,
-                    'c' | 'm' => show_bytes = true,
+                    'm' => show_chars = true,
+                    'c' => show_bytes = true,
                     'L' => show_max_line = true,
                     _ => {}
                 }
@@ -564,7 +583,7 @@ fn parse_wc_flags<'a>(args: &[&'a str]) -> (WcFlags, Vec<&'a str>) {
     }
 
     // If no flags specified, show all
-    if !show_lines && !show_words && !show_bytes && !show_max_line {
+    if !show_lines && !show_words && !show_chars && !show_bytes && !show_max_line {
         show_lines = true;
         show_words = true;
         show_bytes = true;
@@ -574,6 +593,7 @@ fn parse_wc_flags<'a>(args: &[&'a str]) -> (WcFlags, Vec<&'a str>) {
         WcFlags {
             lines: show_lines,
             words: show_words,
+            chars: show_chars,
             bytes: show_bytes,
             max_line_length: show_max_line,
         },
@@ -585,6 +605,7 @@ fn parse_wc_flags<'a>(args: &[&'a str]) -> (WcFlags, Vec<&'a str>) {
 struct WcStats {
     lines: usize,
     words: usize,
+    chars: usize,
     bytes: usize,
     max_line_length: usize,
     current_line_length: usize,
@@ -595,6 +616,10 @@ struct WcStats {
 
 impl WcStats {
     fn update(&mut self, byte: u8) {
+        let is_utf8_lead = (byte & 0xC0) != 0x80;
+        if is_utf8_lead {
+            self.chars += 1;
+        }
         if byte.is_ascii_whitespace() {
             self.in_word = false;
         } else if !self.in_word {
@@ -607,7 +632,9 @@ impl WcStats {
             self.current_line_length = 0;
             self.ended_with_newline = true;
         } else {
-            self.current_line_length += 1;
+            if is_utf8_lead {
+                self.current_line_length += 1;
+            }
             self.ended_with_newline = false;
         }
     }
@@ -620,6 +647,16 @@ impl WcStats {
             self.max_line_length = self.max_line_length.max(self.current_line_length);
         }
     }
+
+    fn counts(&self) -> WcCounts {
+        WcCounts {
+            lines: self.lines,
+            words: self.words,
+            chars: self.chars,
+            bytes: self.bytes,
+            max_line_length: self.max_line_length,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,7 +667,7 @@ fn wc_emit_reader(
     flags: &WcFlags,
     cmd: &str,
     size_known: bool,
-) -> Result<(usize, usize, usize, usize), i32> {
+) -> Result<WcCounts, i32> {
     let mut stats = WcStats::default();
     let mut buffer = [0u8; 4096];
 
@@ -651,24 +688,27 @@ fn wc_emit_reader(
     }
 
     stats.finalize();
-    wc_emit_row(output, path, flags, &stats, size_known);
-    Ok((stats.lines, stats.words, stats.bytes, stats.max_line_length))
+    let counts = stats.counts();
+    wc_emit_row(output, path, flags, counts, size_known);
+    Ok(counts)
 }
 
 fn wc_emit_row(
     output: &mut dyn UtilOutput,
     path: Option<&str>,
     flags: &WcFlags,
-    stats: &WcStats,
+    stats: WcCounts,
     size_known: bool,
 ) {
-    let values = (stats.lines, stats.words, stats.bytes, stats.max_line_length);
     let mut max_digits = 1usize;
     if flags.lines {
         max_digits = max_digits.max(wc_digits(stats.lines));
     }
     if flags.words {
         max_digits = max_digits.max(wc_digits(stats.words));
+    }
+    if flags.chars {
+        max_digits = max_digits.max(wc_digits(stats.chars));
     }
     if flags.bytes {
         max_digits = max_digits.max(wc_digits(stats.bytes));
@@ -685,12 +725,13 @@ fn wc_emit_row(
     } else {
         max_digits
     };
-    wc_emit_row_with_width(output, path, flags, &values, width);
+    wc_emit_row_with_width(output, path, flags, stats, width);
 }
 
 fn wc_column_count(flags: &WcFlags) -> usize {
     usize::from(flags.lines)
         + usize::from(flags.words)
+        + usize::from(flags.chars)
         + usize::from(flags.bytes)
         + usize::from(flags.max_line_length)
 }
@@ -699,22 +740,25 @@ fn wc_emit_row_with_width(
     output: &mut dyn UtilOutput,
     path: Option<&str>,
     flags: &WcFlags,
-    stats: &(usize, usize, usize, usize),
+    stats: WcCounts,
     width: usize,
 ) {
     let fmt = |n: usize| format!("{n:>width$}");
     let mut parts = Vec::new();
     if flags.lines {
-        parts.push(fmt(stats.0));
+        parts.push(fmt(stats.lines));
     }
     if flags.words {
-        parts.push(fmt(stats.1));
+        parts.push(fmt(stats.words));
+    }
+    if flags.chars {
+        parts.push(fmt(stats.chars));
     }
     if flags.bytes {
-        parts.push(fmt(stats.2));
+        parts.push(fmt(stats.bytes));
     }
     if flags.max_line_length {
-        parts.push(fmt(stats.3));
+        parts.push(fmt(stats.max_line_length));
     }
     let mut out = parts.join(" ");
     if let Some(path) = path {
@@ -725,23 +769,19 @@ fn wc_emit_row_with_width(
     output.stdout(out.as_bytes());
 }
 
-fn wc_emit_totals(
-    ctx: &mut UtilContext<'_>,
-    lines: usize,
-    words: usize,
-    bytes: usize,
-    flags: &WcFlags,
-    width: usize,
-) {
+fn wc_emit_totals(ctx: &mut UtilContext<'_>, totals: WcCounts, flags: &WcFlags, width: usize) {
     let mut parts = Vec::new();
     if flags.lines {
-        parts.push(format!("{lines:>width$}"));
+        parts.push(format!("{:>width$}", totals.lines));
     }
     if flags.words {
-        parts.push(format!("{words:>width$}"));
+        parts.push(format!("{:>width$}", totals.words));
+    }
+    if flags.chars {
+        parts.push(format!("{:>width$}", totals.chars));
     }
     if flags.bytes {
-        parts.push(format!("{bytes:>width$}"));
+        parts.push(format!("{:>width$}", totals.bytes));
     }
     if flags.max_line_length {
         parts.push(format!("{:>width$}", 0)); // total max-line not meaningful
@@ -855,22 +895,23 @@ fn parse_grep_long_option(arg: &str, flags: &mut GrepFlags) -> bool {
 fn parse_grep_valued_short_option(argv: &[&str], i: usize, flags: &mut GrepFlags) -> Option<usize> {
     let arg = argv[i];
     // Glued numeric value: `-A2`, `-B10`, `-C3`, `-m5`.
-    if arg.len() > 2 {
-        let (letter, rest) = arg.split_at(2);
-        if matches!(letter, "-A" | "-B" | "-C" | "-m") {
-            let n: usize = rest.parse().ok()?;
-            match letter {
-                "-A" => flags.after_context = n,
-                "-B" => flags.before_context = n,
-                "-C" => {
-                    flags.before_context = n;
-                    flags.after_context = n;
-                }
-                "-m" => flags.max_count = Some(n),
-                _ => unreachable!(),
+    if let Some((letter, rest)) = ["-A", "-B", "-C", "-m"].into_iter().find_map(|prefix| {
+        arg.strip_prefix(prefix)
+            .filter(|r| !r.is_empty())
+            .map(|r| (prefix, r))
+    }) {
+        let n: usize = rest.parse().ok()?;
+        match letter {
+            "-A" => flags.after_context = n,
+            "-B" => flags.before_context = n,
+            "-C" => {
+                flags.before_context = n;
+                flags.after_context = n;
             }
-            return Some(1);
+            "-m" => flags.max_count = Some(n),
+            _ => unreachable!(),
         }
+        return Some(1);
     }
     let next = argv.get(i + 1).copied()?;
     match arg {
@@ -1493,10 +1534,12 @@ fn parse_sed_script(script: &str) -> Vec<SedInstruction> {
             SedCmd::Print
         } else if rest == "q" {
             SedCmd::Quit
-        } else if rest.starts_with("y/") || rest.starts_with("y|") {
-            let delim = rest.as_bytes()[1] as char;
-            let inner = &rest[2..];
-            let parts: Vec<&str> = inner.split(delim).collect();
+        } else if let Some(after_y) = rest.strip_prefix('y') {
+            let mut chars = after_y.chars();
+            let Some(delim) = chars.next().filter(|c| !c.is_whitespace() && *c != '\\') else {
+                continue;
+            };
+            let parts: Vec<&str> = chars.as_str().split(delim).collect();
             if parts.len() >= 2 {
                 SedCmd::Transliterate(parts[0].chars().collect(), parts[1].chars().collect())
             } else {
@@ -3508,7 +3551,7 @@ fn column_widths(rows: &[Vec<&str>]) -> Vec<usize> {
     let mut col_widths = vec![0usize; max_cols];
     for row in rows {
         for (i, field) in row.iter().enumerate() {
-            col_widths[i] = col_widths[i].max(field.len());
+            col_widths[i] = col_widths[i].max(field.chars().count());
         }
     }
     col_widths
@@ -3522,7 +3565,7 @@ fn column_format_row(row: &[&str], col_widths: &[usize]) -> String {
         }
         line.push_str(field);
         if i + 1 < row.len() {
-            line.push_str(&" ".repeat(col_widths[i].saturating_sub(field.len())));
+            line.push_str(&" ".repeat(col_widths[i].saturating_sub(field.chars().count())));
         }
     }
     line
@@ -4316,5 +4359,60 @@ mod tests {
         let (status, out, err) = run(util_grep, &["grep", "-oi", "test", "/cn.txt"], &mut fs);
         assert_eq!(status, 0, "{err}");
         assert_eq!(out, "test\n");
+
+        // Multibyte filename and pattern starting with 3-byte UTF-8 char must not panic
+        // in glued short-option parsing (`-A`/`-B`/`-C`/`-m`).
+        let mut cn_fs = make_fs_with_file("/功能点解析.md", "54. 第一项\n55. 功能点\n".as_bytes());
+        let (status, out, err) = run(
+            util_grep,
+            &["grep", "-n", "^5[4-8]\\.", "/功能点解析.md"],
+            &mut cn_fs,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "1:54. 第一项\n2:55. 功能点\n");
+
+        let (status, out, err) = run(util_grep, &["grep", "功能点", "/功能点解析.md"], &mut cn_fs);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "55. 功能点\n");
+
+        // `sed y` supports arbitrary delimiters including UTF-8 without byte-indexing.
+        let (status, out, err) = run_stdin(
+            util_sed,
+            &["sed", "y，甲乙，丙丁，"],
+            "甲乙甲\n".as_bytes(),
+            &mut cn_fs,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "丙丁丙\n");
+    }
+
+    #[test]
+    fn wc_counts_utf8_chars_for_m_and_line_chars_for_l_upper() {
+        let mut fs = make_fs_with_file("/cn.txt", "中文\n功能点\n".as_bytes());
+        let (status, out, err) = run(util_wc, &["wc", "-m", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        // '中','文','\n','功','能','点','\n' = 7 chars (17 bytes).
+        assert_eq!(out, "7 /cn.txt\n");
+
+        let (status, out, err) = run(util_wc, &["wc", "-c", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "17 /cn.txt\n");
+
+        let (status, out, err) = run(util_wc, &["wc", "-L", "/cn.txt"], &mut fs);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "3 /cn.txt\n");
+    }
+
+    #[test]
+    fn column_aligns_by_utf8_char_count() {
+        let mut fs = make_fs();
+        let (status, out, err) = run_stdin(
+            util_column,
+            &["column", "-t"],
+            "中 a\nabcd b\n".as_bytes(),
+            &mut fs,
+        );
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "中     a\nabcd  b\n");
     }
 }

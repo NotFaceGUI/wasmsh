@@ -370,7 +370,7 @@ fn parse_long_option(opts: &mut CurlOpts, arg: &str, cur: &mut ArgCursor<'_>) ->
 
 fn parse_short_option(opts: &mut CurlOpts, arg: &str, cur: &mut ArgCursor<'_>) -> ArgResult<()> {
     let flags = &arg[1..];
-    let mut it = flags.chars().enumerate().peekable();
+    let mut it = flags.char_indices().peekable();
     while let Some((idx, ch)) = it.next() {
         match ch {
             's' => opts.silent = true,
@@ -400,7 +400,7 @@ fn parse_short_option(opts: &mut CurlOpts, arg: &str, cur: &mut ArgCursor<'_>) -
                 opts.dropped_security_flags.push(format!("-{ch}"));
             }
             'X' | 'H' | 'd' | 'o' | 'w' | 'u' | 'A' | 'e' | 'D' | 'F' | 'T' | 'b' | 'r' | 'z' => {
-                let rest: String = flags[idx + 1..].to_string();
+                let rest: String = flags[idx + ch.len_utf8()..].to_string();
                 consume_short_with_arg(opts, ch, &rest, cur)?;
                 return Ok(());
             }

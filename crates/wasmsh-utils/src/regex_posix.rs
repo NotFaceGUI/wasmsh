@@ -191,7 +191,11 @@ impl Regex {
             };
             if let Some(mut caps) = matcher.matches_exact(&input[start..]) {
                 if let Some((rel_start, rel_end)) = caps[0] {
-                    caps[0] = Some((start + rel_start, start + rel_end));
+                    for slot in &mut caps {
+                        if let Some((gs, ge)) = *slot {
+                            *slot = Some((start + gs, start + ge));
+                        }
+                    }
                     return Some((caps, start + rel_start, start + rel_end));
                 }
             }
@@ -579,5 +583,9 @@ mod tests {
 
         let lit = Regex::compile_bre("模板.*").unwrap();
         assert_eq!(lit.replace("文件-模板审计.docx", "已替换"), "文件-已替换");
+
+        // Anchored leftmost search shifts subgroup captures relative to full subject.
+        let anchored = Regex::compile_bre(r"中\(文\)$").unwrap();
+        assert_eq!(anchored.replace("前中文", r"\1"), "前文");
     }
 }
