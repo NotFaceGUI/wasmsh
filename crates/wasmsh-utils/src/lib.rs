@@ -35,6 +35,7 @@ mod join_ops;
 mod jq_ops;
 mod math_ops;
 mod regex_posix;
+pub use regex_posix::{GrepMatcher, GrepMatcherOptions};
 mod search_ops;
 mod system_ops;
 mod text_ops;

@@ -27,6 +27,9 @@
 // numeric flag.  They are exercised by unit tests in this module.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
+use std::fmt;
+
 use posix_regex::compile::PosixRegexBuilder;
 use posix_regex::PosixRegex;
 
@@ -43,6 +46,7 @@ use posix_regex::PosixRegex;
 pub(crate) struct Regex {
     inner: PosixRegex<'static>,
     empty: bool,
+    has_end_anchor: bool,
 }
 
 impl Regex {
@@ -70,17 +74,38 @@ impl Regex {
 
     fn compile(pattern: &str, extended: bool) -> Result<Self, String> {
         let empty = pattern.is_empty();
+        let has_end_anchor = pattern.contains('$');
         let inner = PosixRegexBuilder::new(pattern.as_bytes())
             .with_default_classes()
             .extended(extended)
             .compile()
             .map_err(|e| format!("{e:?}"))?;
-        Ok(Self { inner, empty })
+        Ok(Self {
+            inner,
+            empty,
+            has_end_anchor,
+        })
     }
 
     /// Return `true` if the regex matches anywhere in `subject`.
     pub(crate) fn is_match(&self, subject: &str) -> bool {
-        self.find(subject).is_some()
+        if self.empty {
+            return true;
+        }
+        if let Some(caps) = self
+            .inner
+            .matches(subject.as_bytes(), Some(1))
+            .into_iter()
+            .next()
+        {
+            if let Some((start, _)) = caps[0] {
+                if subject.is_char_boundary(start) {
+                    return true;
+                }
+                return self.find(subject).is_some();
+            }
+        }
+        false
     }
 
     /// Find the first (leftmost-longest) match in `subject`, returning the
@@ -90,8 +115,9 @@ impl Regex {
     /// semantics for patterns ending in an anchor (e.g. `X+$` against
     /// `abcXXX` reports a one-char match at the end instead of the longest
     /// match starting at the first `X`). We correct that here: start from the
-    /// engine's candidate, and if it does not begin at offset 0, scan earlier
-    /// offsets with an anchored match to find the true leftmost start.
+    /// engine's candidate, and if it does not begin at offset 0 and the
+    /// pattern contains `$`, scan earlier offsets with an anchored match to
+    /// find the true leftmost start.
     pub(crate) fn find(&self, subject: &str) -> Option<(usize, usize)> {
         let (_, rel_start, rel_end) = self.leftmost_match(subject, 0)?;
         Some((rel_start, rel_end))
@@ -112,16 +138,24 @@ impl Regex {
             return Some((vec![Some((0, 0))].into_boxed_slice(), 0, 0));
         }
         let slice = &subject[cursor..];
-        let no_start = self.inner.clone().no_start(true);
+        let mut no_start: Option<PosixRegex<'static>> = None;
         let mut offset = 0usize;
         while offset <= slice.len() {
             let sub = &slice[offset..];
             let allow_start = cursor + offset == 0;
-            let matcher = if allow_start { &self.inner } else { &no_start };
+            let matcher = if allow_start {
+                &self.inner
+            } else {
+                no_start.get_or_insert_with(|| self.inner.clone().no_start(true))
+            };
             let input = sub.as_bytes();
-            let found = if let Some(caps) = matcher.matches(input, Some(1)).into_iter().next() {
-                if let Some((rel_start, rel_end)) = caps[0] {
-                    if rel_start == 0 {
+            let found = matcher
+                .matches(input, Some(1))
+                .into_iter()
+                .next()
+                .and_then(|caps| {
+                    let (rel_start, rel_end) = caps[0]?;
+                    if rel_start == 0 || !self.has_end_anchor {
                         Some((caps, rel_start, rel_end))
                     } else if let Some(anchored) = self.anchored_search(sub, rel_start, allow_start)
                     {
@@ -129,12 +163,7 @@ impl Regex {
                     } else {
                         Some((caps, rel_start, rel_end))
                     }
-                } else {
-                    self.anchored_search(sub, input.len(), allow_start)
-                }
-            } else {
-                self.anchored_search(sub, input.len(), allow_start)
-            };
+                });
 
             let (mut caps, raw_start, raw_end) = found?;
             if !sub.is_char_boundary(raw_start) {
@@ -424,6 +453,526 @@ fn append_replacement(
     }
 }
 
+/// Compilation options for [`GrepMatcher`].
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct GrepMatcherOptions {
+    pub extended: bool,
+    pub fixed: bool,
+    pub ignore_case: bool,
+    pub word_match: bool,
+}
+
+/// Precompiled grep pattern matcher shared by `util_grep` and streaming
+/// pipeline `grep`. Compiles patterns once per command invocation instead of
+/// once per line, dispatches pure-literal patterns/alternations directly to
+/// substring search, and prefilters regex branches with guaranteed leading
+/// literal substrings when available.
+pub struct GrepMatcher {
+    needs_lowercase: bool,
+    word_match: bool,
+    patterns: Vec<CompiledGrepPattern>,
+}
+
+impl fmt::Debug for GrepMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrepMatcher")
+            .field("needs_lowercase", &self.needs_lowercase)
+            .field("word_match", &self.word_match)
+            .field("pattern_count", &self.patterns.len())
+            .finish()
+    }
+}
+
+enum CompiledGrepPattern {
+    Branches(Vec<GrepBranch>),
+}
+
+enum GrepBranch {
+    AlwaysMatch,
+    Literal {
+        needle: String,
+        anchor_start: bool,
+        anchor_end: bool,
+    },
+    Regex {
+        re: Regex,
+        required_literal: Option<String>,
+    },
+}
+
+impl GrepMatcher {
+    /// Compile a slice of grep patterns once for repeated line matching.
+    pub fn compile(patterns: &[&str], options: GrepMatcherOptions) -> Self {
+        let needs_lowercase = options.ignore_case
+            && patterns
+                .iter()
+                .any(|p| pattern_needs_lowercase(p, options.fixed));
+        let compiled = patterns
+            .iter()
+            .map(|pat| {
+                let normalized: Cow<'_, str> = if needs_lowercase {
+                    Cow::Owned(pat.to_lowercase())
+                } else {
+                    Cow::Borrowed(*pat)
+                };
+                compile_grep_pattern(&normalized, options.extended, options.fixed)
+            })
+            .collect();
+        Self {
+            needs_lowercase,
+            word_match: options.word_match,
+            patterns: compiled,
+        }
+    }
+
+    /// Convenience wrapper accepting owned `String` patterns.
+    pub fn compile_strings(patterns: &[String], options: GrepMatcherOptions) -> Self {
+        let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        Self::compile(&refs, options)
+    }
+
+    /// Return `true` if any compiled pattern matches `line`.
+    pub fn is_match(&self, line: &str) -> bool {
+        let haystack: Cow<'_, str> = if self.needs_lowercase {
+            Cow::Owned(line.to_lowercase())
+        } else {
+            Cow::Borrowed(line)
+        };
+        self.patterns
+            .iter()
+            .any(|pat| pat.is_match(&haystack, self.word_match))
+    }
+
+    /// Find the first match per pattern for `grep -o`, returning slices
+    /// mapped back to `line`'s original casing when byte lengths align.
+    pub fn find_matches(&self, line: &str) -> Vec<String> {
+        let haystack: Cow<'_, str> = if self.needs_lowercase {
+            Cow::Owned(line.to_lowercase())
+        } else {
+            Cow::Borrowed(line)
+        };
+        let mut out = Vec::new();
+        for pat in &self.patterns {
+            if let Some((start, end)) = pat.find_first(&haystack, self.word_match) {
+                out.push(slice_original_match(line, &haystack, start, end));
+            }
+        }
+        out
+    }
+}
+
+fn pattern_needs_lowercase(pattern: &str, fixed: bool) -> bool {
+    if !fixed && (pattern.contains('[') || pattern.contains('\\')) {
+        return true;
+    }
+    pattern
+        .chars()
+        .any(|c| c.to_lowercase().ne(c.to_uppercase()))
+}
+
+fn compile_grep_pattern(pattern: &str, extended: bool, fixed: bool) -> CompiledGrepPattern {
+    if fixed {
+        if pattern.is_empty() {
+            return CompiledGrepPattern::Branches(vec![GrepBranch::AlwaysMatch]);
+        }
+        return CompiledGrepPattern::Branches(vec![GrepBranch::Literal {
+            needle: pattern.to_string(),
+            anchor_start: false,
+            anchor_end: false,
+        }]);
+    }
+
+    if extended {
+        if let Some(parts) = split_ere_top_level_alternations(pattern) {
+            if parts.len() > 1 {
+                let mut branches = Vec::with_capacity(parts.len());
+                let mut all_ok = true;
+                for part in parts {
+                    let Some(branch) = compile_single_branch(part, true) else {
+                        all_ok = false;
+                        break;
+                    };
+                    branches.push(branch);
+                }
+                if all_ok {
+                    return CompiledGrepPattern::Branches(branches);
+                }
+            }
+        }
+    }
+
+    if let Some(branch) = compile_single_branch(pattern, extended) {
+        return CompiledGrepPattern::Branches(vec![branch]);
+    }
+
+    // Regex compile failed — fall back to literal matching (splitting ERE `|`
+    // as historical fallback behaviour).
+    if extended && pattern.contains('|') {
+        let branches = pattern
+            .split('|')
+            .map(|alt| compile_fallback_literal(alt.trim()))
+            .collect();
+        return CompiledGrepPattern::Branches(branches);
+    }
+    CompiledGrepPattern::Branches(vec![compile_fallback_literal(pattern)])
+}
+
+fn compile_fallback_literal(pattern: &str) -> GrepBranch {
+    let (anchor_start, rest) = pattern
+        .strip_prefix('^')
+        .map_or((false, pattern), |r| (true, r));
+    let (anchor_end, core) = rest.strip_suffix('$').map_or((false, rest), |r| (true, r));
+    if core.is_empty() && !anchor_start && !anchor_end {
+        GrepBranch::AlwaysMatch
+    } else {
+        GrepBranch::Literal {
+            needle: core.to_string(),
+            anchor_start,
+            anchor_end,
+        }
+    }
+}
+
+fn compile_single_branch(branch: &str, extended: bool) -> Option<GrepBranch> {
+    if branch.is_empty() {
+        return Some(GrepBranch::AlwaysMatch);
+    }
+    let (anchor_start, rest) = branch
+        .strip_prefix('^')
+        .map_or((false, branch), |r| (true, r));
+    let (anchor_end, core) = rest.strip_suffix('$').map_or((false, rest), |r| (true, r));
+    if !has_regex_meta(core, extended) {
+        return Some(GrepBranch::Literal {
+            needle: core.to_string(),
+            anchor_start,
+            anchor_end,
+        });
+    }
+    let compiled = if extended {
+        Regex::compile_ere(branch)
+    } else {
+        Regex::compile_bre(branch)
+    };
+    let re = compiled.ok()?;
+    let required_literal = extract_leading_required_literal(branch, extended);
+    Some(GrepBranch::Regex {
+        re,
+        required_literal,
+    })
+}
+
+fn has_regex_meta(s: &str, extended: bool) -> bool {
+    if extended {
+        s.bytes().any(|b| {
+            matches!(
+                b,
+                b'.' | b'*' | b'+' | b'?' | b'[' | b'(' | b')' | b'{' | b'|' | b'^' | b'$' | b'\\'
+            )
+        })
+    } else {
+        s.bytes()
+            .any(|b| matches!(b, b'.' | b'*' | b'[' | b'^' | b'$' | b'\\'))
+    }
+}
+
+/// Split an ERE pattern at top-level `|` boundaries outside `(...)`, `[...]`,
+/// and backslash escapes. Returns `None` on unbalanced brackets/parens or a
+/// trailing escape so the caller can let the full compiler or fallback handle it.
+fn split_ere_top_level_alternations(pattern: &str) -> Option<Vec<&str>> {
+    let bytes = pattern.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'[' => {
+                i = skip_posix_bracket(bytes, i)?;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'|' if paren_depth == 0 => {
+                parts.push(&pattern[seg_start..i]);
+                seg_start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    parts.push(&pattern[seg_start..]);
+    Some(parts)
+}
+
+/// Advance past a POSIX bracket expression starting at `bytes[start] == b'['`.
+/// Returns the index immediately after the closing `]`, or `None` if unclosed.
+fn skip_posix_bracket(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && matches!(bytes[i + 1], b':' | b'.' | b'=') {
+            let delim = bytes[i + 1];
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == delim && bytes[i + 1] == b']' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if bytes[i] == b']' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract an unambiguous literal prefix that MUST appear in any string
+/// matching `branch` (which has no top-level alternation). Used as a fast
+/// substring prefilter before invoking the POSIX NFA.
+fn extract_leading_required_literal(branch: &str, extended: bool) -> Option<String> {
+    if !extended && branch.contains(r"\|") {
+        return None;
+    }
+    let rest = branch.strip_prefix('^').unwrap_or(branch);
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(&next) = chars.peek() else {
+                break;
+            };
+            if !extended && matches!(next, '?' | '*' | '{') {
+                out.pop();
+                break;
+            }
+            let escaped_literal = if extended {
+                matches!(
+                    next,
+                    '.' | '/'
+                        | '-'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '+'
+                        | '?'
+                        | '*'
+                        | '^'
+                        | '$'
+                        | '|'
+                        | '\\'
+                        | '{'
+                        | '}'
+                )
+            } else {
+                matches!(next, '.' | '[' | ']' | '*' | '^' | '$' | '\\')
+            };
+            if escaped_literal {
+                chars.next();
+                out.push(next);
+                continue;
+            }
+            break;
+        }
+        let is_meta = if extended {
+            matches!(
+                ch,
+                '.' | '*' | '+' | '?' | '[' | '(' | ')' | '{' | '|' | '^' | '$'
+            )
+        } else {
+            matches!(ch, '.' | '*' | '[' | '^' | '$')
+        };
+        if is_meta {
+            if matches!(ch, '?' | '*' | '{') {
+                out.pop();
+            }
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+impl CompiledGrepPattern {
+    fn is_match(&self, haystack: &str, word_match: bool) -> bool {
+        let Self::Branches(branches) = self;
+        branches.iter().any(|b| b.is_match(haystack, word_match))
+    }
+
+    fn find_first(&self, haystack: &str, word_match: bool) -> Option<(usize, usize)> {
+        let Self::Branches(branches) = self;
+        let mut best: Option<(usize, usize)> = None;
+        for branch in branches {
+            if let Some((start, end)) = branch.find_first(haystack, word_match) {
+                best = match best {
+                    None => Some((start, end)),
+                    Some((bs, be)) if start < bs || (start == bs && end > be) => Some((start, end)),
+                    Some(prev) => Some(prev),
+                };
+            }
+        }
+        best
+    }
+}
+
+impl GrepBranch {
+    fn is_match(&self, haystack: &str, word_match: bool) -> bool {
+        match self {
+            Self::AlwaysMatch => true,
+            Self::Literal {
+                needle,
+                anchor_start,
+                anchor_end,
+            } => literal_branch_find(haystack, needle, *anchor_start, *anchor_end, word_match)
+                .is_some(),
+            Self::Regex {
+                re,
+                required_literal,
+            } => {
+                if let Some(req) = required_literal {
+                    if !haystack.contains(req.as_str()) {
+                        return false;
+                    }
+                }
+                if word_match {
+                    re.find_iter_offsets(haystack)
+                        .into_iter()
+                        .any(|(start, end)| word_boundaries_ok(haystack, start, end))
+                } else {
+                    re.is_match(haystack)
+                }
+            }
+        }
+    }
+
+    fn find_first(&self, haystack: &str, word_match: bool) -> Option<(usize, usize)> {
+        match self {
+            Self::AlwaysMatch => Some((0, 0)),
+            Self::Literal {
+                needle,
+                anchor_start,
+                anchor_end,
+            } => literal_branch_find(haystack, needle, *anchor_start, *anchor_end, word_match),
+            Self::Regex {
+                re,
+                required_literal,
+            } => {
+                if let Some(req) = required_literal {
+                    if !haystack.contains(req.as_str()) {
+                        return None;
+                    }
+                }
+                if word_match {
+                    re.find_iter_offsets(haystack)
+                        .into_iter()
+                        .find(|&(start, end)| word_boundaries_ok(haystack, start, end))
+                } else {
+                    re.find(haystack)
+                }
+            }
+        }
+    }
+}
+
+fn literal_branch_find(
+    haystack: &str,
+    needle: &str,
+    anchor_start: bool,
+    anchor_end: bool,
+    word_match: bool,
+) -> Option<(usize, usize)> {
+    if anchor_start && anchor_end {
+        return (haystack == needle).then_some((0, haystack.len()));
+    }
+    if anchor_start {
+        if !haystack.starts_with(needle) {
+            return None;
+        }
+        let end = needle.len();
+        if word_match && !word_boundaries_ok(haystack, 0, end) {
+            return None;
+        }
+        return Some((0, end));
+    }
+    if anchor_end {
+        if !haystack.ends_with(needle) {
+            return None;
+        }
+        let start = haystack.len() - needle.len();
+        let end = haystack.len();
+        if word_match && !word_boundaries_ok(haystack, start, end) {
+            return None;
+        }
+        return Some((start, end));
+    }
+    if !word_match {
+        let start = haystack.find(needle)?;
+        return Some((start, start + needle.len()));
+    }
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        if word_boundaries_ok(haystack, start, end) {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn word_boundaries_ok(line: &str, start: usize, end: usize) -> bool {
+    let before_ok = line[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let after_ok = line[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    before_ok && after_ok
+}
+
+fn slice_original_match(line: &str, haystack: &str, start: usize, end: usize) -> String {
+    if line.len() == haystack.len() {
+        if let Some(s) = line.get(start..end) {
+            return s.to_string();
+        }
+    }
+    haystack.get(start..end).unwrap_or("").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +1136,75 @@ mod tests {
         // Anchored leftmost search shifts subgroup captures relative to full subject.
         let anchored = Regex::compile_bre(r"中\(文\)$").unwrap();
         assert_eq!(anchored.replace("前中文", r"\1"), "前文");
+    }
+
+    #[test]
+    fn grep_matcher_handles_ere_alternation_groups_word_and_only_matching() {
+        let mixed = GrepMatcher::compile(
+            &["家宽|宽带|IPS?LC|ISP"],
+            GrepMatcherOptions {
+                extended: true,
+                fixed: false,
+                ignore_case: true,
+                word_match: false,
+            },
+        );
+        assert!(mixed.is_match("美国静态家宽独享"));
+        assert!(mixed.is_match("high-speed iplc route"));
+        assert!(mixed.is_match("high-speed ipslc route"));
+        assert!(mixed.is_match("双 isp 线路"));
+        assert!(!mixed.is_match("ordinary unrelated line"));
+
+        let grouped = GrepMatcher::compile(
+            &[r"linux\.do.*(dots|astra|mcp|codex)"],
+            GrepMatcherOptions {
+                extended: true,
+                fixed: false,
+                ignore_case: true,
+                word_match: false,
+            },
+        );
+        assert!(grouped.is_match("https://linux.do/t/topic/123 Coding Tools MCP"));
+        assert!(!grouped.is_match("https://linux.do/t/topic/123 nothing here"));
+        assert!(!grouped.is_match("https://example.com/mcp"));
+
+        // Pure CJK case-insensitive pattern does not need per-line lowercasing.
+        let cjk = GrepMatcher::compile(
+            &["家宽"],
+            GrepMatcherOptions {
+                extended: true,
+                fixed: false,
+                ignore_case: true,
+                word_match: false,
+            },
+        );
+        assert!(!cjk.needs_lowercase);
+        assert!(cjk.is_match("美国静态家宽独享"));
+
+        // `-w` must inspect later occurrences when the first occurrence is inside a longer word.
+        let word = GrepMatcher::compile(
+            &["foo"],
+            GrepMatcherOptions {
+                extended: false,
+                fixed: false,
+                ignore_case: false,
+                word_match: true,
+            },
+        );
+        assert!(word.is_match("foobar foo"));
+        assert!(!word.is_match("foobar foobaz"));
+
+        // `-o` selects the leftmost-longest match across ERE alternations.
+        let alt = GrepMatcher::compile(
+            &["foo|bar|foobar"],
+            GrepMatcherOptions {
+                extended: true,
+                fixed: false,
+                ignore_case: false,
+                word_match: false,
+            },
+        );
+        assert_eq!(alt.find_matches("xx bar foobar"), vec!["bar"]);
+        assert_eq!(alt.find_matches("xx foobar bar"), vec!["foobar"]);
     }
 }

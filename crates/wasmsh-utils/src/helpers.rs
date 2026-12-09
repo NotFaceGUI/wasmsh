@@ -147,12 +147,17 @@ pub(crate) fn read_next_line_from_reader(
     output: &mut dyn UtilOutput,
     cmd: &str,
 ) -> Result<Option<(String, bool)>, i32> {
+    let mut scan_from = 0usize;
     loop {
-        if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+            let pos = scan_from + rel;
             let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
             let _ = line.pop();
-            return Ok(Some((String::from_utf8_lossy(&line).to_string(), true)));
+            let text = String::from_utf8(line)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            return Ok(Some((text, true)));
         }
+        scan_from = pending.len();
 
         let mut buffer = [0u8; 4096];
         match reader.read(&mut buffer) {
@@ -161,7 +166,9 @@ pub(crate) fn read_next_line_from_reader(
                     return Ok(None);
                 }
                 let line = std::mem::take(pending);
-                return Ok(Some((String::from_utf8_lossy(&line).to_string(), false)));
+                let text = String::from_utf8(line)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                return Ok(Some((text, false)));
             }
             Ok(read) => pending.extend_from_slice(&buffer[..read]),
             Err(err) => {

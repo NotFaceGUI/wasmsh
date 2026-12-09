@@ -207,9 +207,12 @@ impl ExecState {
 }
 
 const STREAMING_YES_MAX_LINES: usize = 65_536;
-const PIPEBUFFER_STREAMING_CAPACITY: usize = 1;
+const PIPEBUFFER_STREAMING_CAPACITY: usize = 64 * 1024;
 /// Bounded queue capacity used by progressive external pipelines.
 const EXTERNAL_STREAM_PIPE_CAPACITY: usize = 64 * 1024;
+/// Chunk threshold for coalescing small per-line utility/builtin writes to
+/// redirected file sinks before flushing them to the underlying VFS.
+const OUTPUT_ROUTER_FILE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default)]
 struct OutputCapture {
@@ -225,6 +228,12 @@ struct CapturedOutput {
     stderr: Vec<u8>,
 }
 
+struct BufferedFileWrite {
+    path: String,
+    sink: Rc<RefCell<Box<dyn VfsWriteSink>>>,
+    buf: Vec<u8>,
+}
+
 struct RuntimeOutputRouter<'a> {
     exec: &'a mut ExecState,
     exec_io: Option<&'a mut ExecIo>,
@@ -234,6 +243,7 @@ struct RuntimeOutputRouter<'a> {
     vm_output_bytes: &'a mut u64,
     vm_output_limit: u64,
     vm_diagnostics: &'a mut Vec<wasmsh_vm::DiagnosticEvent>,
+    file_buffer: Option<BufferedFileWrite>,
 }
 
 impl RuntimeOutputRouter<'_> {
@@ -254,6 +264,69 @@ impl RuntimeOutputRouter<'_> {
         }
     }
 
+    fn write_file_chunk_direct(
+        &mut self,
+        path: &str,
+        sink: &Rc<RefCell<Box<dyn VfsWriteSink>>>,
+        data: &[u8],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        if let Err(err) = sink.borrow_mut().write(data) {
+            let msg = format!("wasmsh: write error: {err}\n");
+            self.append_visible_output_direct(msg.as_bytes(), false);
+            self.vm_diagnostics.push(wasmsh_vm::DiagnosticEvent {
+                level: wasmsh_vm::DiagLevel::Error,
+                category: wasmsh_vm::DiagCategory::Filesystem,
+                message: format!("write failed for {path}: {err}"),
+            });
+        }
+    }
+
+    fn flush_file_buffer(&mut self) {
+        if let Some(pending) = self.file_buffer.take() {
+            if !pending.buf.is_empty() {
+                self.write_file_chunk_direct(&pending.path, &pending.sink, &pending.buf);
+            }
+        }
+    }
+
+    fn write_file_buffered(
+        &mut self,
+        path: &str,
+        sink: &Rc<RefCell<Box<dyn VfsWriteSink>>>,
+        data: &[u8],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let same_target = self
+            .file_buffer
+            .as_ref()
+            .is_some_and(|pending| Rc::ptr_eq(&pending.sink, sink));
+        if !same_target {
+            self.flush_file_buffer();
+        }
+        if data.len() >= OUTPUT_ROUTER_FILE_BUFFER_BYTES {
+            self.flush_file_buffer();
+            self.write_file_chunk_direct(path, sink, data);
+            return;
+        }
+        let should_flush = {
+            let pending = self.file_buffer.get_or_insert_with(|| BufferedFileWrite {
+                path: path.to_string(),
+                sink: Rc::clone(sink),
+                buf: Vec::with_capacity(data.len().max(4096)),
+            });
+            pending.buf.extend_from_slice(data);
+            pending.buf.len() >= OUTPUT_ROUTER_FILE_BUFFER_BYTES
+        };
+        if should_flush {
+            self.flush_file_buffer();
+        }
+    }
+
     fn write_output_destination_direct(&mut self, destination: &OutputTarget, data: &[u8]) -> bool {
         match destination {
             OutputTarget::InheritStdout => {
@@ -271,15 +344,7 @@ impl RuntimeOutputRouter<'_> {
                 false
             }
             OutputTarget::File { path, sink, .. } => {
-                if let Err(err) = sink.borrow_mut().write(data) {
-                    let msg = format!("wasmsh: write error: {err}\n");
-                    self.append_visible_output_direct(msg.as_bytes(), false);
-                    self.vm_diagnostics.push(wasmsh_vm::DiagnosticEvent {
-                        level: wasmsh_vm::DiagLevel::Error,
-                        category: wasmsh_vm::DiagCategory::Filesystem,
-                        message: format!("write failed for {path}: {err}"),
-                    });
-                }
+                self.write_file_buffered(path, sink, data);
                 false
             }
             OutputTarget::Pipe(pipe) => {
@@ -367,11 +432,17 @@ impl RuntimeOutputRouter<'_> {
     }
 }
 
-struct RuntimeBuiltinSink<'a> {
-    router: &'a mut RuntimeOutputRouter<'a>,
+impl Drop for RuntimeOutputRouter<'_> {
+    fn drop(&mut self) {
+        self.flush_file_buffer();
+    }
 }
 
-impl wasmsh_builtins::OutputSink for RuntimeBuiltinSink<'_> {
+struct RuntimeBuiltinSink<'a, 'b> {
+    router: &'a mut RuntimeOutputRouter<'b>,
+}
+
+impl wasmsh_builtins::OutputSink for RuntimeBuiltinSink<'_, '_> {
     fn stdout(&mut self, data: &[u8]) {
         self.router.write_stdout(data);
     }
@@ -381,12 +452,12 @@ impl wasmsh_builtins::OutputSink for RuntimeBuiltinSink<'_> {
     }
 }
 
-struct RuntimeUtilSink<'a> {
-    router: &'a mut RuntimeOutputRouter<'a>,
+struct RuntimeUtilSink<'a, 'b> {
+    router: &'a mut RuntimeOutputRouter<'b>,
     command_pipes: &'a RefCell<Vec<(String, Vec<u8>)>>,
 }
 
-impl wasmsh_utils::UtilOutput for RuntimeUtilSink<'_> {
+impl wasmsh_utils::UtilOutput for RuntimeUtilSink<'_, '_> {
     fn stdout(&mut self, data: &[u8]) {
         self.router.write_stdout(data);
     }
@@ -838,7 +909,7 @@ impl LiveProcessSubstRunner {
             match write_result {
                 WriteResult::Written(written) | WriteResult::WouldBlock(written) if written > 0 => {
                     offset += written;
-                    let _ = self.pump(None);
+                    while self.pump(None) {}
                 }
                 WriteResult::Written(_) | WriteResult::WouldBlock(_) => {
                     if !self.pump(None) {
@@ -864,7 +935,7 @@ impl LiveProcessSubstRunner {
             match write_result {
                 WriteResult::Written(written) | WriteResult::WouldBlock(written) if written > 0 => {
                     offset += written;
-                    let _ = self.pump(Some(parent));
+                    while self.pump(Some(parent)) {}
                 }
                 WriteResult::Written(_) | WriteResult::WouldBlock(_) => {
                     if !self.pump(Some(parent)) {
@@ -3068,12 +3139,17 @@ pub(crate) fn streaming_read_next_line(
     reader: &mut dyn Read,
     pending: &mut Vec<u8>,
 ) -> std::io::Result<Option<(String, bool)>> {
+    let mut scan_from = 0usize;
     loop {
-        if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+            let pos = scan_from + rel;
             let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
             let _ = line.pop();
-            return Ok(Some((String::from_utf8_lossy(&line).to_string(), true)));
+            let text = String::from_utf8(line)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            return Ok(Some((text, true)));
         }
+        scan_from = pending.len();
 
         let mut buffer = [0u8; 4096];
         match reader.read(&mut buffer) {
@@ -3082,7 +3158,9 @@ pub(crate) fn streaming_read_next_line(
                     return Ok(None);
                 }
                 let line = std::mem::take(pending);
-                return Ok(Some((String::from_utf8_lossy(&line).to_string(), false)));
+                let text = String::from_utf8(line)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                return Ok(Some((text, false)));
             }
             Ok(read) => pending.extend_from_slice(&buffer[..read]),
             Err(err) => return Err(err),
@@ -3513,6 +3591,7 @@ impl RuntimeVmExecutor<'_> {
             vm_output_bytes: &mut vm.output_bytes,
             vm_output_limit: vm.limits.output_byte_limit,
             vm_diagnostics: &mut vm.diagnostics,
+            file_buffer: None,
         };
         router.write_stderr(data);
     }
@@ -3704,34 +3783,33 @@ impl VmExecutor for RuntimeVmExecutor<'_> {
             &mut *self.exec,
             exec_io,
             |current_exec_io, proc_subst_out_scopes, exec| {
-                let mut router = RuntimeOutputRouter {
-                    exec,
-                    exec_io: current_exec_io.as_mut(),
-                    proc_subst_out_scopes,
-                    vm_stdout: &mut vm.stdout,
-                    vm_stderr: &mut vm.stderr,
-                    vm_output_bytes: &mut vm.output_bytes,
-                    vm_output_limit: vm.limits.output_byte_limit,
-                    vm_diagnostics: &mut vm.diagnostics,
-                };
-                let mut sink = RuntimeBuiltinSink {
-                    router: &mut router,
-                };
-                {
-                    let status = {
-                        let mut ctx = wasmsh_builtins::BuiltinContext {
-                            state: &mut vm.state,
-                            output: &mut sink,
-                            fs: Some(fs),
-                            stdin,
-                        };
-                        builtin_fn(&mut ctx, &argv_refs)
+                let status = {
+                    let mut router = RuntimeOutputRouter {
+                        exec,
+                        exec_io: current_exec_io.as_mut(),
+                        proc_subst_out_scopes,
+                        vm_stdout: &mut vm.stdout,
+                        vm_stderr: &mut vm.stderr,
+                        vm_output_bytes: &mut vm.output_bytes,
+                        vm_output_limit: vm.limits.output_byte_limit,
+                        vm_diagnostics: &mut vm.diagnostics,
+                        file_buffer: None,
                     };
-                    if name == "read" {
-                        install_read_remainder(&mut vm.state, current_exec_io);
-                    }
-                    status
+                    let mut sink = RuntimeBuiltinSink {
+                        router: &mut router,
+                    };
+                    let mut ctx = wasmsh_builtins::BuiltinContext {
+                        state: &mut vm.state,
+                        output: &mut sink,
+                        fs: Some(fs),
+                        stdin,
+                    };
+                    builtin_fn(&mut ctx, &argv_refs)
+                };
+                if name == "read" {
+                    install_read_remainder(&mut vm.state, current_exec_io);
                 }
+                status
             },
         );
         if let Some(last) = expanded.last() {
@@ -6235,6 +6313,26 @@ impl WorkerRuntime {
         !matches!(stage, StreamingPipelineStage::BufferedCommand(_))
     }
 
+    fn streaming_pipe_capacity(&self) -> usize {
+        let limit = self.vm.limits.pipe_byte_limit;
+        let max_for_limit = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+        PIPEBUFFER_STREAMING_CAPACITY.min(max_for_limit).max(1)
+    }
+
+    fn streaming_stage_pipe_capacity(
+        &self,
+        stages: &[StreamingPipelineStage],
+        idx: usize,
+    ) -> usize {
+        if matches!(stages.get(idx), Some(StreamingPipelineStage::Tee(_))) && idx + 1 < stages.len()
+        {
+            // Keep `tee` coupled byte-for-byte with downstream demand (e.g. `yes | tee f | head -n 5`)
+            // so `tee` never writes unpulled bytes past a downstream early close.
+            return 1;
+        }
+        self.streaming_pipe_capacity()
+    }
+
     fn execute_pipebuffer_streaming_pipeline(
         &mut self,
         source_reader: Option<Box<dyn Read>>,
@@ -6245,7 +6343,11 @@ impl WorkerRuntime {
     ) -> bool {
         let mut processes = Vec::new();
         let output_pipes: Vec<Rc<RefCell<PipeBuffer>>> = (0..stages.len())
-            .map(|_| Rc::new(RefCell::new(PipeBuffer::new(PIPEBUFFER_STREAMING_CAPACITY))))
+            .map(|idx| {
+                Rc::new(RefCell::new(PipeBuffer::new(
+                    self.streaming_stage_pipe_capacity(stages, idx),
+                )))
+            })
             .collect();
         let ctx = StreamingStageCtx {
             stages,
@@ -6297,7 +6399,9 @@ impl WorkerRuntime {
         ctx: &StreamingStageCtx<'_>,
         processes: &mut Vec<StreamingPipeProcess<'static>>,
     ) -> Option<bool> {
-        let source_pipe = Rc::new(RefCell::new(PipeBuffer::new(PIPEBUFFER_STREAMING_CAPACITY)));
+        let source_pipe = Rc::new(RefCell::new(PipeBuffer::new(
+            self.streaming_pipe_capacity(),
+        )));
         let source_stderr = Rc::new(RefCell::new(Vec::new()));
         let source_status = Rc::new(RefCell::new(0));
         processes.push(StreamingPipeProcess::Read(PipeReadProcess::new(
@@ -8403,7 +8507,11 @@ impl WorkerRuntime {
             .collect();
         let stage_pipe_stderr = vec![false; stages.len()];
         let output_pipes: Vec<Rc<RefCell<PipeBuffer>>> = (0..stages.len())
-            .map(|_| Rc::new(RefCell::new(PipeBuffer::new(PIPEBUFFER_STREAMING_CAPACITY))))
+            .map(|idx| {
+                Rc::new(RefCell::new(PipeBuffer::new(
+                    self.streaming_stage_pipe_capacity(&stages, idx),
+                )))
+            })
             .collect();
         let mut processes = Vec::new();
 
@@ -8701,7 +8809,9 @@ impl WorkerRuntime {
         if isolated_runtime.is_none() && self.pipeline_requires_runtime(&pipeline) {
             return None;
         }
-        let source_pipe = Rc::new(RefCell::new(PipeBuffer::new(PIPEBUFFER_STREAMING_CAPACITY)));
+        let source_pipe = Rc::new(RefCell::new(PipeBuffer::new(
+            self.streaming_pipe_capacity(),
+        )));
         let (processes, stage_stderr, stage_pipe_stderr, final_pipe, _) =
             if let Some(runtime) = isolated_runtime.as_mut() {
                 runtime.build_live_process_subst_pipeline(&pipeline, Some(source_pipe.clone()))?
@@ -10212,6 +10322,7 @@ impl WorkerRuntime {
                 vm_output_bytes: &mut self.vm.output_bytes,
                 vm_output_limit: self.vm.limits.output_byte_limit,
                 vm_diagnostics: &mut self.vm.diagnostics,
+                file_buffer: None,
             };
             let mut sink = RuntimeBuiltinSink {
                 router: &mut router,
@@ -10366,6 +10477,7 @@ impl WorkerRuntime {
                 vm_output_bytes: &mut self.vm.output_bytes,
                 vm_output_limit: self.vm.limits.output_byte_limit,
                 vm_diagnostics: &mut self.vm.diagnostics,
+                file_buffer: None,
             };
             let mut output = RuntimeUtilSink {
                 router: &mut router,
@@ -14184,5 +14296,125 @@ mod tests {
         });
         assert_eq!(get_stderr(&events), "");
         assert_eq!(get_stdout(&events), "7\n3\n丙丁\n功能\n点解\n析\n5\n");
+    }
+
+    #[test]
+    fn utility_file_redirection_coalesces_host_append_calls() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use wasmsh_fs::{DirEntry, FsError, HostFsBridge, Metadata};
+
+        struct CountingBridge {
+            files: Mutex<HashMap<String, Vec<u8>>>,
+            append_calls: AtomicUsize,
+        }
+
+        impl HostFsBridge for CountingBridge {
+            fn stat(&self, path: &str) -> Result<Metadata, FsError> {
+                if path == "/" || path == "/workspace" {
+                    return Ok(Metadata {
+                        is_dir: true,
+                        is_symlink: false,
+                        size: 0,
+                        mode: 0o755,
+                    });
+                }
+                let files = self.files.lock().unwrap();
+                let data = files
+                    .get(path)
+                    .ok_or_else(|| FsError::NotFound(path.to_string()))?;
+                Ok(Metadata {
+                    is_dir: false,
+                    is_symlink: false,
+                    size: data.len() as u64,
+                    mode: 0o644,
+                })
+            }
+
+            fn lstat(&self, path: &str) -> Result<Metadata, FsError> {
+                self.stat(path)
+            }
+
+            fn read_dir(&self, _path: &str) -> Result<Vec<DirEntry>, FsError> {
+                Ok(Vec::new())
+            }
+
+            fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| FsError::NotFound(path.to_string()))
+            }
+
+            fn write_file(&self, path: &str, data: &[u8], create_new: bool) -> Result<(), FsError> {
+                let mut files = self.files.lock().unwrap();
+                if create_new && files.contains_key(path) {
+                    return Err(FsError::AlreadyExists(path.to_string()));
+                }
+                files.insert(path.to_string(), data.to_vec());
+                Ok(())
+            }
+
+            fn append_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
+                self.append_calls.fetch_add(1, Ordering::SeqCst);
+                let mut files = self.files.lock().unwrap();
+                files
+                    .entry(path.to_string())
+                    .or_default()
+                    .extend_from_slice(data);
+                Ok(())
+            }
+
+            fn create_dir(&self, _path: &str) -> Result<(), FsError> {
+                Ok(())
+            }
+
+            fn remove_file(&self, path: &str) -> Result<(), FsError> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+
+            fn remove_dir(&self, _path: &str) -> Result<(), FsError> {
+                Ok(())
+            }
+
+            fn set_mode(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
+                Ok(())
+            }
+        }
+
+        let mut initial = HashMap::new();
+        let items: Vec<String> = (0..700).map(|i| format!("\"row-{i}\"")).collect();
+        initial.insert(
+            "/workspace/arr.json".to_string(),
+            format!("[{}]", items.join(",")).into_bytes(),
+        );
+        let bridge = Arc::new(CountingBridge {
+            files: Mutex::new(initial),
+            append_calls: AtomicUsize::new(0),
+        });
+
+        let mut runtime = WorkerRuntime::new();
+        runtime.handle_command(HostCommand::Init {
+            step_budget: 0,
+            allowed_hosts: vec![],
+            network_policy: None,
+        });
+        runtime.set_host_fs_bridge(bridge.clone());
+
+        let events = runtime.handle_command(HostCommand::Run {
+            input: "jq -r '.[]' /workspace/arr.json > /workspace/out.txt; wc -l /workspace/out.txt"
+                .into(),
+        });
+        assert_eq!(get_stderr(&events), "");
+        assert_eq!(get_stdout(&events), "700 /workspace/out.txt\n");
+        let calls = bridge.append_calls.load(Ordering::SeqCst);
+        assert!(
+            calls <= 2,
+            "expected jq stdout redirection to coalesce writes into <=2 append_file calls, got {calls}"
+        );
     }
 }

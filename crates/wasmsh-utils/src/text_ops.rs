@@ -969,144 +969,12 @@ fn parse_grep_short_cluster(cluster: &str, flags: &mut GrepFlags) {
     }
 }
 
-fn grep_match_pattern(line: &str, pattern: &str, flags: &GrepFlags) -> bool {
-    let (l, p) = if flags.ignore_case {
-        (line.to_lowercase(), pattern.to_lowercase())
-    } else {
-        (line.to_string(), pattern.to_string())
-    };
-
-    // `-F` (fixed strings) bypasses the regex engine entirely.
-    if flags.fixed {
-        return grep_match_single(&l, &p, flags);
-    }
-
-    // Try the POSIX regex engine first (BRE by default, ERE with `-E`).
-    // Fall back to the old literal matcher if the pattern does not parse
-    // — this matches the historical behaviour for malformed patterns.
-    let compiled = if flags.extended {
-        crate::regex_posix::Regex::compile_ere(&p)
-    } else {
-        crate::regex_posix::Regex::compile_bre(&p)
-    };
-    if let Ok(re) = compiled {
-        return if flags.word_match {
-            grep_regex_word_match(&l, &re)
-        } else {
-            re.is_match(&l)
-        };
-    }
-    // Compile failed — fall back to the historical literal matcher.
-    if flags.extended && p.contains('|') {
-        return p
-            .split('|')
-            .any(|alt| grep_match_single(&l, alt.trim(), flags));
-    }
-    grep_match_single(&l, &p, flags)
-}
-
-fn grep_match_single(line: &str, pattern: &str, flags: &GrepFlags) -> bool {
-    if flags.word_match {
-        for word in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if word == pattern {
-                return true;
-            }
-        }
-        return false;
-    }
-    grep_matches(line, pattern, false) // already lowercased if needed
-}
-
-/// Word-boundary match built on top of the regex engine: the regex must
-/// match inside the line AND the matched span must be flanked by
-/// non-word characters (or line boundaries).
-fn grep_regex_word_match(line: &str, re: &crate::regex_posix::Regex) -> bool {
-    for (start, end) in re.find_iter_offsets(line) {
-        let before_ok = start == 0
-            || !line.as_bytes()[start - 1].is_ascii_alphanumeric()
-                && line.as_bytes()[start - 1] != b'_';
-        let after_ok = end >= line.len()
-            || !line.as_bytes()[end].is_ascii_alphanumeric() && line.as_bytes()[end] != b'_';
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
-}
-
-fn grep_find_match(line: &str, pattern: &str, flags: &GrepFlags) -> Option<String> {
-    let (l, p) = if flags.ignore_case {
-        (line.to_lowercase(), pattern.to_lowercase())
-    } else {
-        (line.to_string(), pattern.to_string())
-    };
-
-    if !flags.fixed {
-        if let Some(hit) = grep_find_regex_match(line, &l, &p, flags) {
-            return Some(hit);
-        }
-        // On regex compile failure we fall through to literal substring
-        // matching so malformed patterns still produce output.
-    }
-
-    grep_find_literal_match(line, &l, &p, flags.word_match)
-}
-
-fn grep_slice_match(line: &str, needle_line: &str, start: usize, end: usize) -> String {
-    if line.len() == needle_line.len() {
-        if let Some(s) = line.get(start..end) {
-            return s.to_string();
-        }
-    }
-    needle_line.get(start..end).unwrap_or("").to_string()
-}
-
-fn grep_find_regex_match(
+fn grep_line_matches(
     line: &str,
-    needle_line: &str,
-    pattern: &str,
     flags: &GrepFlags,
-) -> Option<String> {
-    let compiled = if flags.extended {
-        crate::regex_posix::Regex::compile_ere(pattern)
-    } else {
-        crate::regex_posix::Regex::compile_bre(pattern)
-    };
-    let re = compiled.ok()?;
-    re.find_iter_offsets(needle_line)
-        .into_iter()
-        .find(|&(start, end)| !flags.word_match || word_boundaries_ok(needle_line, start, end))
-        .map(|(start, end)| grep_slice_match(line, needle_line, start, end))
-}
-
-fn grep_find_literal_match(
-    line: &str,
-    needle_line: &str,
-    pattern: &str,
-    word_match: bool,
-) -> Option<String> {
-    let start = needle_line.find(pattern)?;
-    let end = start + pattern.len();
-    if word_match && !word_boundaries_ok(needle_line, start, end) {
-        return None;
-    }
-    Some(grep_slice_match(line, needle_line, start, end))
-}
-
-fn word_boundaries_ok(line: &str, start: usize, end: usize) -> bool {
-    let bytes = line.as_bytes();
-    let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-    let after_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
-    before_ok && after_ok
-}
-
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn grep_line_matches(line: &str, flags: &GrepFlags, patterns: &[&str]) -> bool {
-    let matched = patterns.iter().any(|p| grep_match_pattern(line, p, flags));
-    matched != flags.invert
+    matcher: &crate::regex_posix::GrepMatcher,
+) -> bool {
+    matcher.is_match(line) != flags.invert
 }
 
 struct GrepProcessState {
@@ -1138,7 +1006,7 @@ fn grep_process_reader(
     reader: &mut dyn Read,
     filename: Option<&str>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
     cmd: &str,
 ) -> Result<(bool, u64), i32> {
     let mut state = GrepProcessState::new();
@@ -1149,16 +1017,14 @@ fn grep_process_reader(
         read_next_line_from_reader(reader, &mut pending, output, cmd)?
     {
         line_num += 1;
-        if grep_line_matches(&line, flags, patterns) {
+        if grep_line_matches(&line, flags, matcher) {
             if grep_handle_match(
-                output, &line, line_num, filename, flags, patterns, &mut state,
+                output, &line, line_num, filename, flags, matcher, &mut state,
             ) {
                 break;
             }
         } else {
-            grep_handle_nonmatch(
-                output, line, line_num, filename, flags, patterns, &mut state,
-            );
+            grep_handle_nonmatch(output, line, line_num, filename, flags, matcher, &mut state);
         }
     }
 
@@ -1175,7 +1041,7 @@ fn grep_handle_match(
     line_num: usize,
     filename: Option<&str>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
     state: &mut GrepProcessState,
 ) -> bool {
     state.found = true;
@@ -1185,8 +1051,8 @@ fn grep_handle_match(
         return state.should_stop(flags.max_count);
     }
     if !flags.count_only {
-        grep_flush_before_context(output, filename, flags, patterns, state);
-        grep_emit_one(output, line, line_num, filename, flags, patterns);
+        grep_flush_before_context(output, filename, flags, matcher, state);
+        grep_emit_one(output, line, line_num, filename, flags, matcher);
         state.remaining_after = flags.after_context;
         state.printed_separator = true;
     }
@@ -1199,11 +1065,11 @@ fn grep_handle_nonmatch(
     line_num: usize,
     filename: Option<&str>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
     state: &mut GrepProcessState,
 ) {
     if state.remaining_after > 0 && !flags.count_only {
-        grep_emit_one(output, &line, line_num, filename, flags, patterns);
+        grep_emit_one(output, &line, line_num, filename, flags, matcher);
         state.remaining_after -= 1;
         return;
     }
@@ -1219,7 +1085,7 @@ fn grep_flush_before_context(
     output: &mut dyn UtilOutput,
     filename: Option<&str>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
     state: &mut GrepProcessState,
 ) {
     if flags.before_context == 0 || state.before_buf.is_empty() {
@@ -1236,7 +1102,7 @@ fn grep_flush_before_context(
             *before_line_num,
             filename,
             flags,
-            patterns,
+            matcher,
         );
     }
     state.before_buf.clear();
@@ -1260,12 +1126,12 @@ fn grep_emit_count_result(
 fn grep_process_stdin(
     ctx: &mut UtilContext<'_>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
 ) -> Result<(bool, u64), i32> {
     let Some(mut stdin) = ctx.stdin.take() else {
         return Ok((false, 0));
     };
-    grep_process_reader(ctx.output, &mut stdin, None, flags, patterns, "grep")
+    grep_process_reader(ctx.output, &mut stdin, None, flags, matcher, "grep")
 }
 
 fn grep_emit_one(
@@ -1274,7 +1140,7 @@ fn grep_emit_one(
     line_num: usize,
     filename: Option<&str>,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
 ) {
     let mut prefix = String::new();
     if let Some(f) = filename {
@@ -1291,12 +1157,10 @@ fn grep_emit_one(
         let _ = write!(prefix, "{line_num}:");
     }
     if flags.only_matching {
-        for pat in patterns {
-            if let Some(m) = grep_find_match(line, pat, flags) {
-                output.stdout(prefix.as_bytes());
-                output.stdout(m.as_bytes());
-                output.stdout(b"\n");
-            }
+        for matched in matcher.find_matches(line) {
+            output.stdout(prefix.as_bytes());
+            output.stdout(matched.as_bytes());
+            output.stdout(b"\n");
         }
     } else {
         output.stdout(prefix.as_bytes());
@@ -1309,7 +1173,7 @@ fn grep_walk_recursive(
     ctx: &mut UtilContext<'_>,
     dir: &str,
     flags: &GrepFlags,
-    patterns: &[&str],
+    matcher: &crate::regex_posix::GrepMatcher,
     found_any: &mut bool,
 ) {
     let Ok(entries) = ctx.fs.read_dir(dir) else {
@@ -1318,7 +1182,7 @@ fn grep_walk_recursive(
     for entry in entries {
         let child = crate::helpers::child_path(dir, &entry.name);
         if entry.is_dir {
-            grep_walk_recursive(ctx, &child, flags, patterns, found_any);
+            grep_walk_recursive(ctx, &child, flags, matcher, found_any);
         } else {
             if let Some(ref glob) = flags.include_glob {
                 if !crate::helpers::simple_glob_match(glob, &entry.name) {
@@ -1336,7 +1200,7 @@ fn grep_walk_recursive(
                     reader.as_mut(),
                     Some(&child),
                     flags,
-                    patterns,
+                    matcher,
                     "grep",
                 ) else {
                     continue;
@@ -1366,6 +1230,15 @@ pub(crate) fn util_grep(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
         (flags.patterns.clone(), args)
     };
     let patterns: Vec<&str> = pattern_strs.iter().map(String::as_str).collect();
+    let matcher = crate::regex_posix::GrepMatcher::compile(
+        &patterns,
+        crate::regex_posix::GrepMatcherOptions {
+            extended: flags.extended,
+            fixed: flags.fixed,
+            ignore_case: flags.ignore_case,
+            word_match: flags.word_match,
+        },
+    );
 
     if flags.recursive {
         let dir = if file_args.is_empty() {
@@ -1375,7 +1248,7 @@ pub(crate) fn util_grep(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
         };
         let full = resolve_path(ctx.cwd, dir);
         let mut found_any = false;
-        grep_walk_recursive(ctx, &full, &flags, &patterns, &mut found_any);
+        grep_walk_recursive(ctx, &full, &flags, &matcher, &mut found_any);
         return i32::from(!found_any);
     }
 
@@ -1384,7 +1257,7 @@ pub(crate) fn util_grep(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
             ctx.output.stderr(b"grep: missing file operand\n");
             return 2;
         }
-        let Ok((found, _)) = grep_process_stdin(ctx, &flags, &patterns) else {
+        let Ok((found, _)) = grep_process_stdin(ctx, &flags, &matcher) else {
             return 2;
         };
         return i32::from(!found);
@@ -1407,7 +1280,7 @@ pub(crate) fn util_grep(ctx: &mut UtilContext<'_>, argv: &[&str]) -> i32 {
                 reader.as_mut(),
                 fname,
                 &adj_flags,
-                &patterns,
+                &matcher,
                 "grep",
             ) else {
                 continue;

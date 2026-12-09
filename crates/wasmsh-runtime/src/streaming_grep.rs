@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::rc::Rc;
 
+use wasmsh_utils::{GrepMatcher, GrepMatcherOptions};
+
 use crate::{streaming_read_next_line, take_pending_output};
 
 #[derive(Clone, Debug)]
@@ -43,95 +45,12 @@ pub(crate) enum StreamingGrepStep {
     NotMatched,
 }
 
-fn streaming_grep_match_single(line: &str, pattern: &str, flags: &StreamingGrepFlags) -> bool {
-    use posix_regex::compile::PosixRegexBuilder;
-
-    if flags.word_match {
-        return line
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|word| word == pattern);
-    }
-    if flags.fixed {
-        return line.contains(pattern);
-    }
-    // Try POSIX regex first; fall back to literal substring on compile error.
-    match PosixRegexBuilder::new(pattern.as_bytes())
-        .with_default_classes()
-        .compile()
-    {
-        Ok(re) => !re.matches(line.as_bytes(), Some(1)).is_empty(),
-        Err(_) => line.contains(pattern),
-    }
-}
-
-fn streaming_grep_match_pattern(line: &str, pattern: &str, flags: &StreamingGrepFlags) -> bool {
-    let (line_cmp, pattern_cmp) = if flags.ignore_case {
-        (line.to_lowercase(), pattern.to_lowercase())
-    } else {
-        (line.to_string(), pattern.to_string())
-    };
-    if flags.extended && pattern_cmp.contains('|') {
-        return pattern_cmp
-            .split('|')
-            .any(|alt| streaming_grep_match_single(&line_cmp, alt.trim(), flags));
-    }
-    streaming_grep_match_single(&line_cmp, &pattern_cmp, flags)
-}
-
-fn streaming_grep_find_match(
-    line: &str,
-    pattern: &str,
-    flags: &StreamingGrepFlags,
-) -> Option<String> {
-    let (line_cmp, pattern_cmp) = if flags.ignore_case {
-        (line.to_lowercase(), pattern.to_lowercase())
-    } else {
-        (line.to_string(), pattern.to_string())
-    };
-    if flags.word_match {
-        let start = line_cmp.find(&pattern_cmp)?;
-        if start > 0 && line_cmp.as_bytes()[start - 1].is_ascii_alphanumeric() {
-            return None;
-        }
-        let end = start + pattern_cmp.len();
-        if end < line_cmp.len() && line_cmp.as_bytes()[end].is_ascii_alphanumeric() {
-            return None;
-        }
-        let matched = if line_cmp.len() == line.len() {
-            line.get(start..end).unwrap_or(&line_cmp[start..end])
-        } else {
-            &line_cmp[start..end]
-        };
-        Some(matched.to_string())
-    } else {
-        let idx = line_cmp.find(&pattern_cmp)?;
-        let end = idx + pattern_cmp.len();
-        let matched = if line_cmp.len() == line.len() {
-            line.get(idx..end).unwrap_or(&line_cmp[idx..end])
-        } else {
-            &line_cmp[idx..end]
-        };
-        Some(matched.to_string())
-    }
-}
-
-fn streaming_grep_line_matches(
-    line: &str,
-    flags: &StreamingGrepFlags,
-    patterns: &[String],
-) -> bool {
-    let matched = patterns
-        .iter()
-        .any(|pattern| streaming_grep_match_pattern(line, pattern, flags));
-    matched != flags.invert
-}
-
 fn emit_streaming_grep_one(
     output: &mut Vec<u8>,
     line: &str,
     line_num: usize,
     flags: &StreamingGrepFlags,
-    patterns: &[String],
+    matcher: &GrepMatcher,
 ) {
     let mut prefix = String::new();
     if flags.show_filename == Some(true) {
@@ -142,12 +61,10 @@ fn emit_streaming_grep_one(
         let _ = write!(prefix, "{line_num}:");
     }
     if flags.only_matching {
-        for pattern in patterns {
-            if let Some(matched) = streaming_grep_find_match(line, pattern, flags) {
-                output.extend_from_slice(prefix.as_bytes());
-                output.extend_from_slice(matched.as_bytes());
-                output.push(b'\n');
-            }
+        for matched in matcher.find_matches(line) {
+            output.extend_from_slice(prefix.as_bytes());
+            output.extend_from_slice(matched.as_bytes());
+            output.push(b'\n');
         }
     } else {
         output.extend_from_slice(prefix.as_bytes());
@@ -160,6 +77,7 @@ fn emit_streaming_grep_one(
 pub(crate) struct GrepStreamReader<R> {
     inner: R,
     stage: StreamingGrepStage,
+    matcher: GrepMatcher,
     status: Rc<RefCell<i32>>,
     input_pending: Vec<u8>,
     output_pending: Vec<u8>,
@@ -176,9 +94,19 @@ pub(crate) struct GrepStreamReader<R> {
 
 impl<R> GrepStreamReader<R> {
     pub(crate) fn new(inner: R, stage: StreamingGrepStage, status: Rc<RefCell<i32>>) -> Self {
+        let matcher = GrepMatcher::compile_strings(
+            &stage.patterns,
+            GrepMatcherOptions {
+                extended: stage.flags.extended,
+                fixed: stage.flags.fixed,
+                ignore_case: stage.flags.ignore_case,
+                word_match: stage.flags.word_match,
+            },
+        );
         Self {
             inner,
             stage,
+            matcher,
             status,
             input_pending: Vec::new(),
             output_pending: Vec::new(),
@@ -241,7 +169,7 @@ impl<R: Read> GrepStreamReader<R> {
             return Ok(());
         };
         self.line_num += 1;
-        if streaming_grep_line_matches(&line, &self.stage.flags, &self.stage.patterns) {
+        if self.matcher.is_match(&line) != self.stage.flags.invert {
             self.on_match(&line);
         } else {
             self.on_nonmatch(line);
@@ -266,7 +194,7 @@ impl<R: Read> GrepStreamReader<R> {
                 line,
                 self.line_num,
                 &self.stage.flags,
-                &self.stage.patterns,
+                &self.matcher,
             );
             self.remaining_after = self.stage.flags.after_context;
             self.printed_separator = true;
@@ -285,7 +213,7 @@ impl<R: Read> GrepStreamReader<R> {
                 &line,
                 self.line_num,
                 &self.stage.flags,
-                &self.stage.patterns,
+                &self.matcher,
             );
             self.remaining_after -= 1;
             return;
@@ -312,7 +240,7 @@ impl<R: Read> GrepStreamReader<R> {
                 before_line,
                 *before_line_num,
                 &self.stage.flags,
-                &self.stage.patterns,
+                &self.matcher,
             );
         }
         self.before_buf.clear();

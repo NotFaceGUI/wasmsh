@@ -114,12 +114,14 @@ impl PipeBuffer {
             return ReadResult::WouldBlock;
         }
         let to_read = buf.len().min(self.data.len());
-        for slot in &mut buf[..to_read] {
-            *slot = self
-                .data
-                .pop_front()
-                .expect("pipe read length exceeded available data");
+        let (front, back) = self.data.as_slices();
+        let first = to_read.min(front.len());
+        buf[..first].copy_from_slice(&front[..first]);
+        if first < to_read {
+            let second = to_read - first;
+            buf[first..to_read].copy_from_slice(&back[..second]);
         }
+        self.data.drain(..to_read);
         ReadResult::Read(to_read)
     }
 
