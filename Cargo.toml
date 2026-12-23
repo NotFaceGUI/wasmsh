@@ -156,6 +156,15 @@ dbg_macro = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+# Strip debug symbols from third-party dependencies in dev/test builds
+# while keeping workspace file:line backtraces intact.
+debug = false
+
+[profile.dev.build-override]
+# Strip debug symbols from build scripts and proc-macros.
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 16
