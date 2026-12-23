@@ -5,9 +5,7 @@
 //! Init returns Version, Run returns stdout/exit, WriteFile/ReadFile/ListDir
 //! work end-to-end.
 
-mod common;
-
-use common::{get_exit, get_stderr, get_stdout};
+use crate::common::{get_exit, get_stderr, get_stdout};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;

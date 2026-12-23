@@ -1,6 +1,4 @@
-mod common;
-
-use common::{get_exit, get_stderr, get_stdout};
+use crate::common::{get_exit, get_stderr, get_stdout};
 use wasmsh_protocol::HostCommand;
 use wasmsh_runtime::{ExternalCommandResult, WorkerRuntime};
 

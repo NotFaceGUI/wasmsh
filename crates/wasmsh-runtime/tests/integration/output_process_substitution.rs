@@ -11,9 +11,7 @@
 //! These tests run under that configuration: an external handler is registered,
 //! so `clone_for_isolated_process_subst` returns `None`.
 
-mod common;
-
-use common::{get_exit, get_stdout};
+use crate::common::{get_exit, get_stdout};
 use wasmsh_protocol::HostCommand;
 use wasmsh_runtime::WorkerRuntime;
 
