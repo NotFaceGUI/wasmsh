@@ -1,10 +1,27 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { gzipSync } from "node:zlib";
 
-const packageRoot = process.argv[2];
+const args = process.argv.slice(2);
+const packageRoot = args[0];
 if (!packageRoot) {
-  throw new Error("usage: verify-package.mjs <package-root> | --wasm <file.wasm>");
+  throw new Error(
+    "usage: verify-package.mjs <package-root> [--archive <file.tar.gz>] | --wasm <file.wasm>",
+  );
+}
+
+let archivePath = null;
+if (packageRoot !== "--wasm") {
+  for (let i = 1; i < args.length; i += 1) {
+    if (args[i] === "--archive") {
+      archivePath = args[i + 1] || null;
+      if (!archivePath) fail("missing archive path after --archive");
+      i += 1;
+    } else {
+      fail(`unknown argument: ${args[i]}`);
+    }
+  }
 }
 
 const targets = ["web", "nodejs", "bundler"];
@@ -87,6 +104,15 @@ function pinnedVersion(name) {
   return source.match(new RegExp(`^${name}=([^\\r\\n]+)$`, "m"))?.[1] || "unknown";
 }
 
+function pinnedInt(name) {
+  const raw = pinnedVersion(name);
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isFinite(value) || value <= 0) {
+    fail(`invalid numeric ${name} in tools/standalone/versions.env: ${raw}`);
+  }
+  return value;
+}
+
 function filesUnder(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
@@ -94,7 +120,15 @@ function filesUnder(directory) {
   });
 }
 
+const wasmMaxRawBytes = pinnedInt("WASM_MAX_RAW_BYTES");
+const wasmMaxGzipBytes = pinnedInt("WASM_MAX_GZIP_BYTES");
+const archiveMaxBytes = pinnedInt("ARCHIVE_MAX_BYTES");
+
 if (!existsSync(packageRoot)) fail(`missing package directory ${packageRoot}`);
+
+let verifiedWasmRawBytes = 0;
+let verifiedWasmGzipBytes = 0;
+let verifiedTargetSha256;
 
 for (const target of targets) {
   const directory = join(packageRoot, target);
@@ -121,7 +155,39 @@ for (const target of targets) {
     fail(`${target} package metadata has no version`);
   }
 
-  assertCleanWasm(readFileSync(wasm[0]), `${target} WASM (${relative(packageRoot, wasm[0])})`);
+  const wasmBytes = readFileSync(wasm[0]);
+  assertCleanWasm(wasmBytes, `${target} WASM (${relative(packageRoot, wasm[0])})`);
+
+  const targetSha256 = createHash("sha256").update(wasmBytes).digest("hex");
+  if (verifiedTargetSha256 === undefined) {
+    verifiedTargetSha256 = targetSha256;
+    verifiedWasmRawBytes = wasmBytes.length;
+    verifiedWasmGzipBytes = gzipSync(wasmBytes, { level: 9 }).length;
+    if (verifiedWasmRawBytes > wasmMaxRawBytes) {
+      fail(
+        `${target} WASM raw size ${verifiedWasmRawBytes} bytes exceeds budget ${wasmMaxRawBytes} bytes`,
+      );
+    }
+    if (verifiedWasmGzipBytes > wasmMaxGzipBytes) {
+      fail(
+        `${target} WASM gzip-9 size ${verifiedWasmGzipBytes} bytes exceeds budget ${wasmMaxGzipBytes} bytes`,
+      );
+    }
+  } else if (verifiedTargetSha256 !== targetSha256) {
+    fail("target WASM files are not byte-identical");
+  }
+}
+
+let archiveSummary = "";
+if (archivePath) {
+  if (!existsSync(archivePath)) fail(`missing archive file ${archivePath}`);
+  const archiveBytes = statSync(archivePath).size;
+  if (archiveBytes > archiveMaxBytes) {
+    fail(
+      `standalone archive size ${archiveBytes} bytes exceeds budget ${archiveMaxBytes} bytes`,
+    );
+  }
+  archiveSummary = `, archive=${archiveBytes}/${archiveMaxBytes} B`;
 }
 
 for (const file of filesUnder(packageRoot)) {
@@ -236,4 +302,8 @@ if (existsSync(manifestPath)) {
   }
 }
 
-console.log(`verified ${targets.length} targets without Python/Pyodide runtime assets`);
+console.log(
+  `verified ${targets.length} targets without Python/Pyodide runtime assets ` +
+    `(wasm raw=${verifiedWasmRawBytes}/${wasmMaxRawBytes} B, ` +
+    `gzip9=${verifiedWasmGzipBytes}/${wasmMaxGzipBytes} B${archiveSummary})`,
+);

@@ -103,7 +103,11 @@ the complete `SHA256SUMS` file; Node smoke also fails if startup calls
 
 The build uses the pinned Rust toolchain, `wasm-pack`, `wasm-bindgen`,
 Binaryen/`wasm-opt`, Node.js, and locked Playwright dependencies. CI downloads
-the exact Binaryen archive listed in `versions.env`, verifies its SHA-256, and
-then runs `wasm-pack` with `--mode no-install`. A build fails if any required
-tool is missing or reports a different pinned version; it cannot silently skip
+the exact Binaryen, `wasm-pack`, and `wasm-bindgen-cli` archives pinned in
+`versions.env`, verifies their SHA-256 digests, builds with the size-optimized
+`dist` Cargo profile and `--mode no-install`, runs a single `wasm-opt -Os` pass
+for the shared WASM binary, deduplicates the identical WASM binary inside the
+`.tar.gz` archive via tar hardlinks, and enforces WASM and archive size
+budgets. A build fails if any required tool is missing, reports a different
+pinned version, or exceeds the size budget; it cannot silently skip
 optimization or replace a tool with a different version.

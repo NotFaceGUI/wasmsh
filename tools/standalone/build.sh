@@ -146,14 +146,45 @@ for target in bundler web nodejs; do
   rm -rf "$target_dir"
   mkdir -p "$target_dir"
   out_arg="$(realpath --relative-to="$CRATE_DIR" "$target_dir")"
-  echo "Building wasmsh-browser target=$target"
+  echo "Building wasmsh-browser target=$target (profile=dist)"
   "$WASM_PACK_BIN" build \
     --target "$target" \
-    --release \
+    --profile dist \
+    --no-opt \
     --mode no-install \
     --out-dir "$out_arg" \
     "$CRATE_DIR" \
     --locked
+done
+
+# All three wasm-bindgen JS targets share the exact same WASM module.
+# Verify pre-opt byte identity, then run wasm-opt -Os once instead of 3x.
+base_wasm="$OUT_DIR/bundler/wasmsh_browser_bg.wasm"
+test -f "$base_wasm"
+for target in web nodejs; do
+  target_wasm="$OUT_DIR/$target/wasmsh_browser_bg.wasm"
+  test -f "$target_wasm"
+  if ! cmp -s "$base_wasm" "$target_wasm"; then
+    echo "pre-opt WASM differs between bundler and $target; refusing to share a single wasm-opt pass" >&2
+    exit 1
+  fi
+done
+
+opt_dir="$(mktemp -d)"
+trap 'rm -rf "$opt_dir"' EXIT
+opt_wasm="$opt_dir/wasmsh_browser_bg.wasm"
+echo "Optimizing shared WASM once with wasm-opt -Os"
+"$WASM_OPT_BIN" \
+  -Os \
+  --enable-bulk-memory \
+  --enable-mutable-globals \
+  --enable-sign-ext \
+  --enable-nontrapping-float-to-int \
+  "$(native_path "$base_wasm")" \
+  -o "$(native_path "$opt_wasm")"
+
+for target in bundler web nodejs; do
+  cp "$opt_wasm" "$OUT_DIR/$target/wasmsh_browser_bg.wasm"
 done
 
 node "$REPO_ROOT/tools/standalone/verify-package.mjs" "$OUT_DIR"
