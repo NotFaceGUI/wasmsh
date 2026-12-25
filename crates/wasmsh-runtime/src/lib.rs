@@ -9104,6 +9104,9 @@ impl WorkerRuntime {
                 self.last_subst_status = None;
                 for a in &assign.assignments {
                     self.execute_assignment(&a.name, a.value.as_ref());
+                    if self.exec.exit_requested.is_some() {
+                        return;
+                    }
                 }
                 let stdout_before = self.current_stdout_len();
                 self.apply_redirections(&assign.redirections, stdout_before);
@@ -9286,6 +9289,10 @@ impl WorkerRuntime {
         let prefix_saves = self.save_prefix_assignment_targets(&exec.env);
         for assignment in &exec.env {
             self.execute_assignment(&assignment.name, assignment.value.as_ref());
+            if self.exec.exit_requested.is_some() {
+                self.restore_prefix_assignments(prefix_saves, &[]);
+                return;
+            }
         }
 
         if self.try_alias_expansion(&argv) {
@@ -11886,11 +11893,11 @@ impl WorkerRuntime {
             self.vm.state.last_status = 1;
             return;
         }
-        if self.try_assign_array_element(name_str, value) {
+        let val_str = self.expand_assignment_value(value);
+        if self.check_expansion_error() || self.try_assign_array_element(name_str, &val_str) {
             return;
         }
 
-        let val_str = self.expand_assignment_value(value);
         let trimmed = val_str.trim();
         if trimmed.starts_with('(') && trimmed.ends_with(')') {
             self.assign_compound_array(name_str, trimmed, is_append);
@@ -11917,14 +11924,13 @@ impl WorkerRuntime {
             .then_some((&name[..bracket_pos], &name[bracket_pos + 1..name.len() - 1]))
     }
 
-    fn try_assign_array_element(&mut self, name: &str, value: Option<&Word>) -> bool {
+    fn try_assign_array_element(&mut self, name: &str, value: &str) -> bool {
         let Some((base, index)) = Self::parse_array_element_assignment(name) else {
             return false;
         };
-        let val = self.expand_assignment_value(value);
         self.vm
             .state
-            .set_array_element(smol_str::SmolStr::from(base), index, val.into());
+            .set_array_element(smol_str::SmolStr::from(base), index, value.into());
         true
     }
 

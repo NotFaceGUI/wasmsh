@@ -759,6 +759,13 @@ fn try_expand_substring(name: &str, state: &ShellState, out: &mut String) -> boo
     };
     let var_name = &name[..colon_pos];
     let rest = &name[colon_pos + 1..];
+    // In `${x?${fallback:1}}` the colon belongs to the error operand.
+    if var_name
+        .split_once('?')
+        .is_some_and(|(base, _)| is_valid_identifier(base))
+    {
+        return false;
+    }
     // `${var:-2}` is the default-value operator with operand `2`, not a
     // negative-offset substring: a `-`/`=`/`+`/`?` immediately after the
     // colon always introduces an operator. Bash only reads a negative
@@ -848,6 +855,9 @@ fn find_param_operator(name: &str) -> Option<usize> {
 
 fn param_op_len(name: &str, pos: usize) -> usize {
     let bytes = name.as_bytes();
+    if bytes[pos] == b'?' {
+        return 1; // In `${x??}` the second `?` starts the operand.
+    }
     if bytes[pos] == b':' || (pos + 1 < bytes.len() && bytes[pos] == bytes[pos + 1]) {
         2 // :-, :=, :+, :? or ##, %%
     } else {
@@ -988,7 +998,7 @@ fn expand_dollar_in_operand(
     }
 }
 
-/// Handle default/assign/error/alternative operators (`:−`, `-`, `:=`, `=`, `:?`, `:+`, `+`).
+/// Handle default/assign/error/alternative operators (`:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`).
 fn expand_param_default_op(
     var_name: &str,
     operator: &str,
@@ -1003,17 +1013,8 @@ fn expand_param_default_op(
         "-" => expand_param_default_value(val, operand, state, out, depth, false),
         ":=" => expand_param_assign_value(var_name, val, operand, state, out, depth, true),
         "=" => expand_param_assign_value(var_name, val, operand, state, out, depth, false),
-        ":?" | "?" => {
-            let require_non_empty = operator == ":?";
-            let before = out.len();
-            expand_param_error_value(var_name, val, operand, out, require_non_empty);
-            if out.len() != before {
-                // Bash reports the message on stderr and the command fails; do
-                // not leave the text in stdout as a normal expansion result.
-                let message = out.split_off(before);
-                state.set_fatal_shell_error(&message);
-            }
-        }
+        ":?" => expand_param_error_value(var_name, val, operand, state, out, depth, true),
+        "?" => expand_param_error_value(var_name, val, operand, state, out, depth, false),
         ":+" => expand_param_alt_value(val.as_ref(), operand, out, true),
         _ => expand_param_alt_value(val.as_ref(), operand, out, false),
     }
@@ -1060,7 +1061,9 @@ fn expand_param_error_value(
     var_name: &str,
     val: Option<SmolStr>,
     operand: &str,
+    state: &mut ShellState,
     out: &mut String,
+    depth: usize,
     require_non_empty: bool,
 ) {
     if param_has_value(val.as_ref(), require_non_empty) {
@@ -1069,12 +1072,15 @@ fn expand_param_error_value(
         }
         return;
     }
-    let msg = if operand.is_empty() {
-        format!("{var_name}: parameter null or not set")
-    } else {
-        format!("{var_name}: {operand}")
+    let message = match operand {
+        "" if require_non_empty => format!("{var_name}: parameter null or not set"),
+        "" => format!("{var_name}: parameter not set"),
+        _ => {
+            let expanded = expand_operand_inner(operand, state, depth + 1);
+            format!("{var_name}: {expanded}")
+        }
     };
-    out.push_str(&msg);
+    state.set_fatal_shell_error(&message);
 }
 
 fn expand_param_alt_value(
@@ -1126,7 +1132,7 @@ fn expand_param_op_depth(
 ) {
     let val = state.get_var(var_name);
     match operator {
-        ":-" | "-" | ":=" | "=" | ":?" | ":+" | "+" => {
+        ":-" | "-" | ":=" | "=" | ":?" | "?" | ":+" | "+" => {
             expand_param_default_op(var_name, operator, operand, val, state, out, depth);
         }
         "#" | "##" | "%" | "%%" => {
@@ -2835,6 +2841,18 @@ mod tests {
         state.set_var("X".into(), "existing".into());
         let word = make_word(vec![WordPart::Parameter("X:=fallback".into())]);
         assert_eq!(expand_word(&word, &mut state), "existing");
+    }
+
+    #[test]
+    fn expand_error_skips_operand_when_value_is_accepted() {
+        let mut state = ShellState::new();
+        for (param, value) in [("X:?${fallback:=used}", "val"), ("X?${fallback:=used}", "")] {
+            state.set_var("X".into(), value.into());
+            let word = make_word(vec![WordPart::Parameter(param.into())]);
+            assert_eq!(expand_word(&word, &mut state), value);
+            assert!(state.take_shell_error().is_none());
+            assert!(state.get_var("fallback").is_none());
+        }
     }
 
     #[test]

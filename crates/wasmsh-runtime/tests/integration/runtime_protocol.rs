@@ -457,6 +457,61 @@ fn compound_array_assignment_preserves_indexed_array_state() {
 }
 
 #[test]
+fn export_appends_suffix_to_required_parameter() {
+    let input = r#"export XR_SESSION_DIR='/work/session'
+export CARGO_TARGET_DIR="${XR_SESSION_DIR:?}/.cargo-target/abc"
+echo ok:$CARGO_TARGET_DIR"#;
+    let events = run_one_shot(input, 0);
+    assert_eq!(get_exit(&events), 0);
+    assert_eq!(get_stdout(&events), "ok:/work/session/.cargo-target/abc\n");
+    assert_eq!(get_stderr(&events), "");
+}
+
+#[test]
+fn parameter_error_operators_accept_set_values() {
+    let input = r#"x=val
+y="${x:?}/suffix"
+echo ${x:?} "${x:?msg}" ${x?} "${x?msg}" "$y"
+x=""
+echo "a${x?}b" c${x?msg}d"#;
+    for enabled in [true, false] {
+        let events = run_with_vm_subset(input, enabled);
+        assert_eq!(get_exit(&events), 0);
+        assert_eq!(get_stdout(&events), "val val val val val/suffix\nab cd\n");
+        assert_eq!(get_stderr(&events), "");
+    }
+}
+
+#[test]
+fn parameter_error_operators_abort_before_command_execution() {
+    for (script, message) in [
+        ("echo ${x:?}", "parameter null or not set"),
+        (r#"echo "${x:?msg}"; echo unreachable"#, "msg"),
+        (r#"x=""; echo "${x:?}""#, "parameter null or not set"),
+        (r#"x=""; echo ${x:?msg}"#, "msg"),
+        ("echo ${x?}", "parameter not set"),
+        (r#"echo "${x?msg}"; echo unreachable"#, "msg"),
+        (r#"y="${x:?msg}/suffix""#, "msg"),
+        (r#"y="${x?msg}" echo unreachable"#, "msg"),
+        ("echo ${x??}", "?"),
+        (
+            r#"fallback='missing value'; echo "${x:?$fallback}""#,
+            "missing value",
+        ),
+        ("echo ${x?${fallback:-missing}}", "missing"),
+        ("fallback=_missing; echo ${x?${fallback:1}}", "missing"),
+    ] {
+        let stderr = format!("wasmsh: x: {message}\n");
+        for enabled in [true, false] {
+            let events = run_with_vm_subset(script, enabled);
+            assert_eq!(get_exit(&events), 1, "{script}, vm_subset={enabled}");
+            assert_eq!(get_stdout(&events), "", "{script}, vm_subset={enabled}");
+            assert_eq!(get_stderr(&events), stderr, "{script}, vm_subset={enabled}");
+        }
+    }
+}
+
+#[test]
 fn single_stage_literal_commands_apply_brace_and_glob_expansion() {
     let mut rt = new_runtime(0);
     rt.handle_command(HostCommand::WriteFile {
