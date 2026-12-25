@@ -76,8 +76,9 @@ jaq-json = { version = "1", features = ["parse"] }
 hifijson = { version = "0.2" }
 # YAML 1.2 parser — pure Rust, no_std-friendly.  Used by yq to
 # parse input and emit output in the shared jaq Val space.  See
-# ADR-0027.
-saphyr = "0.0.6"
+# ADR-0027.  Disable default `encoding` feature (`encoding_rs`) since
+# yq only parses UTF-8 &str inputs.
+saphyr = { version = "0.0.6", default-features = false }
 # Needed so yaml_ops can construct `jaq_json::Val::Obj` values
 # with the same hasher jaq-json uses internally (foldhash::fast).
 foldhash = { version = "0.1", default-features = false }
