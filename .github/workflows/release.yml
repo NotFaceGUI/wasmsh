@@ -25,17 +25,19 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: standalone-validate
       - run: cargo fmt --all --check
       # Gate the release on the default feature set, which is what the
       # standalone artifact actually builds. Optional features are advisory
       # (see wasm-build.yml) because their Ubuntu build is unverified.
+      # `cargo test --workspace --locked` includes wasmsh-testkit's suite_runner.
       - run: cargo test --workspace --locked
-      - run: cargo test -p wasmsh-testkit --test suite_runner --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   build-candidate:
     name: Build release candidate
-    needs: validate-core
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -45,28 +47,25 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: standalone-wasm-dist
       - name: Load pinned tool versions
         id: versions
         shell: bash
         run: |
           set -euo pipefail
           source tools/standalone/versions.env
-          {
-            echo "node-version=$NODE_VERSION"
-            echo "wasm-pack-version=$WASM_PACK_VERSION"
-            echo "wasm-bindgen-version=$WASM_BINDGEN_CLI_VERSION"
-          } >> "$GITHUB_OUTPUT"
+          echo "node-version=$NODE_VERSION" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: e2e/standalone/package-lock.json
       - name: Install pinned wasm tooling
+        shell: bash
         run: |
-          binaryen_dir="$(bash tools/standalone/install-binaryen.sh "$RUNNER_TEMP/wasmsh-binaryen")"
-          echo "$binaryen_dir/bin" >> "$GITHUB_PATH"
-          cargo install wasm-pack --version "${{ steps.versions.outputs.wasm-pack-version }}" --locked --force
-          cargo install wasm-bindgen-cli --version "${{ steps.versions.outputs.wasm-bindgen-version }}" --locked --force
+          set -euo pipefail
+          tooling_bin="$(bash tools/standalone/install-wasm-tools.sh "$RUNNER_TEMP/wasmsh-tooling")"
+          echo "$tooling_bin" >> "$GITHUB_PATH"
       - run: bash tools/standalone/build.sh dist/standalone-pkg
       - name: Package and checksum release candidate
         env:
@@ -78,7 +77,8 @@ jobs:
           name: wasmsh-release-candidate
           path: dist/standalone/*.tar.gz
           if-no-files-found: error
-          retention-days: 3
+          compression-level: 0
+          retention-days: 1
 
   test-final-artifacts:
     name: Verify release candidate
@@ -116,7 +116,7 @@ jobs:
           tar -xzf "$archive" -C extracted
           root=$(find extracted -mindepth 1 -maxdepth 1 -type d -print -quit)
           test -n "$root"
-          node tools/standalone/verify-package.mjs "$root"
+          node tools/standalone/verify-package.mjs "$root" --archive "$archive"
           (cd "$root" && sha256sum -c SHA256SUMS)
           echo "root=$root" >> "$GITHUB_OUTPUT"
       - run: node tools/standalone/node-smoke.mjs "${{ steps.extract.outputs.root }}"
@@ -125,9 +125,20 @@ jobs:
         working-directory: e2e/standalone
         run: npm ci
       - run: node --experimental-wasm-modules tools/standalone/bundler-smoke.mjs "${{ steps.extract.outputs.root }}"
+      - name: Cache pinned Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/standalone/package-lock.json') }}
       - name: Install pinned Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: e2e/standalone
         run: npx playwright install chromium --with-deps
+      - name: Install Chromium system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        working-directory: e2e/standalone
+        run: npx playwright install-deps chromium
       - name: Put verified web target in browser fixture
         shell: bash
         env:
@@ -153,8 +164,8 @@ jobs:
 
   upload-tested-artifact:
     name: Upload tested release artifact
-    needs: [test-final-artifacts, host-matrix]
-    if: ${{ needs.test-final-artifacts.result == 'success' && needs.host-matrix.result == 'success' }}
+    needs: [validate-core, test-final-artifacts, host-matrix]
+    if: ${{ needs.validate-core.result == 'success' && needs.test-final-artifacts.result == 'success' && needs.host-matrix.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -169,7 +180,8 @@ jobs:
           name: wasmsh-standalone-release
           path: candidate/*.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          compression-level: 0
+          retention-days: 14
 
   host-matrix:
     name: Release host consumption (${{ matrix.os }})
@@ -177,7 +189,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        # ubuntu-24.04 host consumption is already exercised in test-final-artifacts.
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -194,6 +207,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.node-version }}
+          cache: npm
+          cache-dependency-path: e2e/standalone/package-lock.json
       - uses: actions/download-artifact@v4
         with:
           name: wasmsh-release-candidate
@@ -209,7 +224,7 @@ jobs:
           tar -xzf "$archive" -C extracted
           root=$(find extracted -mindepth 1 -maxdepth 1 -type d -print -quit)
           test -n "$root"
-          node tools/standalone/verify-package.mjs "$root"
+          node tools/standalone/verify-package.mjs "$root" --archive "$archive"
           echo "root=$root" >> "$GITHUB_OUTPUT"
       - name: Run Node, clock, network, external, isolation, and cancellation smoke
         run: node tools/standalone/node-smoke.mjs "${{ steps.extract.outputs.root }}"
@@ -223,8 +238,8 @@ jobs:
 
   github-release:
     name: Publish standalone GitHub Release
-    needs: [test-final-artifacts, host-matrix]
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.test-final-artifacts.result == 'success' && needs.host-matrix.result == 'success' }}
+    needs: [validate-core, test-final-artifacts, host-matrix]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-core.result == 'success' && needs.test-final-artifacts.result == 'success' && needs.host-matrix.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
